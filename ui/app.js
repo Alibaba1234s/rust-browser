@@ -138,6 +138,8 @@
   }
 
   function faviconUrlFor(tabOrUrl, explicitFavicon) {
+    // Never leak visited incognito hosts to external favicon endpoints or the persistent shell cache.
+    if (state.incognito) return '';
     if (explicitFavicon) return explicitFavicon;
     const host = hostFromUrl(tabOrUrl);
     if (!host) return '';
@@ -787,9 +789,15 @@
     el.internalPage.classList.remove('hidden');
     const route = tab.url.trim().toLowerCase();
 
-    // Avoid blowing away focused inputs on live RAM ticks when on settings/history/bookmarks/extensions.
+    // Avoid blowing away focused inputs on live ticks when on settings/history/bookmarks/extensions.
     const focusedInside = el.internalPage.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
-    const renderKey = `${route}:${state.totalBlocked}:${state.ramMb}:${state.sleepingCount}:${state.bookmarks.length}:${state.history.length}:${state.downloads.length}:${state.extensions.length}:${JSON.stringify(state.settings)}`;
+    const dlSig = state.downloads
+      .map((d) => `${d.id}:${d.state}:${d.receivedBytes}:${d.totalBytes}`)
+      .join(',');
+    const extSig = state.extensions
+      .map((e) => `${e.id}:${e.enabled}:${e.name}`)
+      .join(',');
+    const renderKey = `${route}:${state.totalBlocked}:${state.ramMb}:${state.sleepingCount}:${state.bookmarks.length}:${state.history.length}:${dlSig}:${extSig}:${JSON.stringify(state.settings)}`;
     if (!force && focusedInside && lastInternalKey.startsWith(route)) {
       return;
     }
@@ -1505,6 +1513,30 @@
           dismissedCwsId = null;
         }
         renderAll();
+      } else if (msg.type === 'adblockDelta') {
+        state.totalBlocked = msg.totalBlocked;
+        const tab = state.tabs.find((t) => t.id === msg.tabId);
+        if (tab) tab.blockedCount = msg.tabBlocked;
+        if (msg.tabId === state.activeTabId) {
+          el.shieldCount.textContent = String(msg.tabBlocked || 0);
+        }
+        if (activePanel === 'shield') {
+          renderSidePanel();
+        }
+      } else if (msg.type === 'downloadDelta') {
+        const dl = state.downloads.find((d) => d.id === msg.id);
+        if (dl) {
+          dl.receivedBytes = msg.receivedBytes;
+          if (msg.totalBytes > 0) dl.totalBytes = msg.totalBytes;
+          dl.state = msg.state;
+        }
+        if (activePanel === 'downloads') {
+          renderSidePanel();
+        }
+        const tab = activeTab();
+        if (tab && tab.url.trim().toLowerCase() === 'rust://downloads') {
+          renderInternalPage();
+        }
       } else if (msg.type === 'uiAction') {
         if (msg.action === 'focusOmnibox') {
           el.omniboxInput.focus();

@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Once, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::Utc;
 use kb_adblock::{normalize_host, AdblockEngine};
@@ -45,12 +45,13 @@ use webview2_com::{
     StateChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
     WebResourceRequestedEventHandler,
 };
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
@@ -63,7 +64,12 @@ use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
     SIGDN_FILESYSPATH,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, ShowWindow,
+    HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_VISIBLE,
+};
 use windows_core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 
 use crate::chrome_html::build_chrome_html;
@@ -71,7 +77,10 @@ use crate::chrome_html::build_chrome_html;
 const MAX_CLOSED_TABS: usize = 25;
 const MIN_ZOOM: f64 = 0.25;
 const MAX_ZOOM: f64 = 3.0;
+const FRAMELESS_RESIZE_EDGE_DIP: f64 = 4.0;
+const DELTA_THROTTLE_MS: u64 = 200;
 static DOWNLOAD_SEQ: AtomicU64 = AtomicU64::new(1);
+static HOST_CLASS_INIT: Once = Once::new();
 
 #[derive(Debug, Clone)]
 pub enum UserEvent {
@@ -180,6 +189,7 @@ enum PendingComEvent {
     ExtensionActionDone {
         toast: Option<(String, String)>,
         refresh: bool,
+        removed_ext_id: Option<String>,
     },
 }
 
@@ -211,6 +221,7 @@ struct Tab {
     muted: bool,
     audible: bool,
     sleeping: bool,
+    suspending: bool,
     loading: bool,
     can_go_back: bool,
     can_go_forward: bool,
@@ -393,8 +404,11 @@ enum ChromeCommand {
 
 pub struct BrowserHost {
     hwnd: HWND,
+    shell_host_hwnd: HWND,
+    content_host_hwnd: HWND,
     proxy: EventLoopProxy<UserEvent>,
     incognito: bool,
+    data_dir: PathBuf,
     extensions_dir: PathBuf,
     env: ICoreWebView2Environment,
     shell_controller: ICoreWebView2Controller,
@@ -419,10 +433,27 @@ pub struct BrowserHost {
     active_downloads: HashMap<String, ICoreWebView2DownloadOperation>,
     loaded_extensions: Vec<ExtensionUiItem>,
     ext_handles: HashMap<String, ICoreWebView2BrowserExtension>,
+    ext_path_map: HashMap<String, PathBuf>,
+    disk_ext_by_path: HashMap<String, InstalledExtension>,
     disk_ext_by_name: HashMap<String, InstalledExtension>,
     cws_installing: Option<String>,
     auto_loaded_disk_exts: bool,
     state_dirty: bool,
+    last_adblock_emit: Option<Instant>,
+    last_download_emit: Option<Instant>,
+}
+
+impl Drop for BrowserHost {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.content_host_hwnd.is_invalid() {
+                let _ = DestroyWindow(self.content_host_hwnd);
+            }
+            if !self.shell_host_hwnd.is_invalid() {
+                let _ = DestroyWindow(self.shell_host_hwnd);
+            }
+        }
+    }
 }
 
 impl BrowserHost {
@@ -455,8 +486,17 @@ impl BrowserHost {
             &store.settings.adblock_custom_domains,
         )));
 
+        let inner_size = window.inner_size();
+        let scale_factor = window.scale_factor();
+
+        // Dedicated Win32 child host containers enforce deterministic Z-order:
+        // `shell_host_hwnd` at HWND_BOTTOM (Chrome UI) and `content_host_hwnd` at HWND_TOP (active web tab).
+        let (shell_host_hwnd, content_host_hwnd) =
+            create_host_containers(hwnd, inner_size.width as i32, inner_size.height as i32)?;
+
         let env = create_shared_environment(&wv2_data_dir)?;
-        let (shell_controller, shell_webview) = create_shell_webview(&env, hwnd, &proxy)?;
+        let (shell_controller, shell_webview) =
+            create_shell_webview(&env, shell_host_hwnd, &proxy)?;
 
         let profile7 = shell_webview
             .cast::<ICoreWebView2_13>()
@@ -464,13 +504,15 @@ impl BrowserHost {
             .and_then(|wv13| unsafe { wv13.Profile().ok() })
             .and_then(|profile| profile.cast::<ICoreWebView2Profile7>().ok());
 
-        let inner_size = window.inner_size();
-        let scale_factor = window.scale_factor();
+        let ext_path_map = load_extension_path_map(&data_dir);
 
         let mut host = Self {
             hwnd,
+            shell_host_hwnd,
+            content_host_hwnd,
             proxy,
             incognito,
+            data_dir,
             extensions_dir,
             env,
             shell_controller,
@@ -495,10 +537,14 @@ impl BrowserHost {
             active_downloads: HashMap::new(),
             loaded_extensions: Vec::new(),
             ext_handles: HashMap::new(),
+            ext_path_map,
+            disk_ext_by_path: HashMap::new(),
             disk_ext_by_name: HashMap::new(),
             cws_installing: None,
             auto_loaded_disk_exts: false,
             state_dirty: false,
+            last_adblock_emit: None,
+            last_download_emit: None,
         };
 
         host.resize(inner_size.width, inner_size.height, scale_factor, window.is_maximized());
@@ -582,6 +628,7 @@ impl BrowserHost {
             muted: false,
             audible: false,
             sleeping: lazy_unloaded,
+            suspending: false,
             loading: false,
             can_go_back: false,
             can_go_forward: false,
@@ -611,6 +658,15 @@ impl BrowserHost {
             bottom: height as i32,
         };
         unsafe {
+            let _ = SetWindowPos(
+                self.shell_host_hwnd,
+                Some(HWND_BOTTOM),
+                0,
+                0,
+                width as i32,
+                height as i32,
+                SWP_NOACTIVATE,
+            );
             let _ = self.shell_controller.SetBounds(full_rect);
             let _ = self.shell_controller.SetIsVisible(true);
         }
@@ -622,45 +678,78 @@ impl BrowserHost {
 
     fn sync_active_tab_visibility_and_bounds(&self) {
         let target_rect = self.compute_physical_content_rect();
-        let show_active_web = !self.overlay_open && target_rect.right > target_rect.left && target_rect.bottom > target_rect.top;
+        let target_w = target_rect.right - target_rect.left;
+        let target_h = target_rect.bottom - target_rect.top;
 
-        for tab in &self.tabs {
-            let Some(ctrl) = tab.controller.as_ref() else {
-                continue;
+        let has_active_web = !self.overlay_open
+            && target_w > 0
+            && target_h > 0
+            && self.tabs.iter().any(|t| {
+                t.id == self.active_tab_id && t.controller.is_some() && !is_internal_url(&t.url)
+            });
+
+        if has_active_web {
+            let local_rect = RECT {
+                left: 0,
+                top: 0,
+                right: target_w,
+                bottom: target_h,
             };
-            let is_active_web =
-                tab.id == self.active_tab_id && !is_internal_url(&tab.url) && show_active_web;
             unsafe {
-                if is_active_web {
-                    let _ = ctrl.SetBounds(target_rect);
-                    let _ = ctrl.SetIsVisible(true);
-                } else {
-                    let _ = ctrl.SetIsVisible(false);
+                let _ = SetWindowPos(
+                    self.content_host_hwnd,
+                    Some(HWND_TOP),
+                    target_rect.left,
+                    target_rect.top,
+                    target_w,
+                    target_h,
+                    SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.content_host_hwnd, SW_SHOWNA);
+                let _ = SetWindowPos(
+                    self.shell_host_hwnd,
+                    Some(HWND_BOTTOM),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            for tab in &self.tabs {
+                let Some(ctrl) = tab.controller.as_ref() else {
+                    continue;
+                };
+                unsafe {
+                    if tab.id == self.active_tab_id && !is_internal_url(&tab.url) {
+                        let _ = ctrl.SetBounds(local_rect);
+                        let _ = ctrl.SetIsVisible(true);
+                    } else {
+                        let _ = ctrl.SetIsVisible(false);
+                    }
                 }
+            }
+        } else {
+            for tab in &self.tabs {
+                if let Some(ctrl) = tab.controller.as_ref() {
+                    unsafe {
+                        let _ = ctrl.SetIsVisible(false);
+                    }
+                }
+            }
+            unsafe {
+                let _ = ShowWindow(self.content_host_hwnd, SW_HIDE);
             }
         }
     }
 
     fn compute_physical_content_rect(&self) -> RECT {
-        let s = self.scale_factor;
-        let max_w = self.phys_size.0 as i32;
-        let max_h = self.phys_size.1 as i32;
-
-        let left = (self.content_rect.x * s).round().clamp(0.0, max_w as f64) as i32;
-        let top = (self.content_rect.y * s).round().clamp(0.0, max_h as f64) as i32;
-        let right = ((self.content_rect.x + self.content_rect.width) * s)
-            .round()
-            .clamp(left as f64, max_w as f64) as i32;
-        let bottom = ((self.content_rect.y + self.content_rect.height) * s)
-            .round()
-            .clamp(top as f64, max_h as f64) as i32;
-
-        RECT {
-            left,
-            top,
-            right,
-            bottom,
-        }
+        compute_physical_content_rect_for(
+            self.content_rect,
+            self.phys_size,
+            self.scale_factor,
+            self.maximized,
+        )
     }
 
     fn save_store(&self) {
@@ -736,6 +825,7 @@ impl BrowserHost {
                     && !t.pinned
                     && !t.audible
                     && !t.sleeping
+                    && !t.suspending
                     && t.controller.is_some()
                     && !is_internal_url(&t.url)
             })
@@ -757,22 +847,28 @@ impl BrowserHost {
     }
 
     fn suspend_tab(&mut self, tab_id: u64) {
-        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
-        if tab.id == self.active_tab_id || tab.pinned || tab.audible || tab.sleeping {
+        if tab.id == self.active_tab_id
+            || tab.pinned
+            || tab.audible
+            || tab.sleeping
+            || tab.suspending
+        {
             return;
         }
-        let Some(ctrl) = tab.controller.as_ref() else {
+        let Some(ctrl) = tab.controller.clone() else {
             return;
         };
-        let Some(webview) = tab.webview.as_ref() else {
+        let Some(webview) = tab.webview.clone() else {
             return;
         };
         let Ok(wv3) = webview.cast::<ICoreWebView2_3>() else {
             return;
         };
 
+        tab.suspending = true;
         unsafe {
             let _ = ctrl.SetIsVisible(false);
         }
@@ -811,10 +907,11 @@ impl BrowserHost {
             if tab.lazy_unloaded {
                 tab.lazy_unloaded = false;
                 tab.sleeping = false;
+                tab.suspending = false;
                 if !is_internal_url(&tab.url) {
                     need_spawn_url = Some(tab.url.clone());
                 }
-            } else if tab.sleeping {
+            } else if tab.sleeping || tab.suspending {
                 if let Some(wv) = tab.webview.as_ref() {
                     if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
                         unsafe {
@@ -823,6 +920,7 @@ impl BrowserHost {
                     }
                 }
                 tab.sleeping = false;
+                tab.suspending = false;
             } else if tab.controller.is_none() && !tab.creating && !is_internal_url(&tab.url) {
                 need_spawn_url = Some(tab.url.clone());
             }
@@ -844,15 +942,29 @@ impl BrowserHost {
                 *shared = url.clone();
             }
             if is_internal {
+                // Fully close any existing WebView2 controller so media/scripts stop immediately.
+                if let Some(ctrl) = tab.controller.take() {
+                    unsafe {
+                        let _ = ctrl.Close();
+                    }
+                }
+                tab.webview = None;
+                tab.creating = false;
+                tab.pending_navigate = None;
                 tab.title = default_title_for_url(&url);
                 tab.favicon.clear();
                 tab.loading = false;
+                tab.audible = false;
+                tab.can_go_back = false;
+                tab.can_go_forward = false;
                 tab.blocked_count = 0;
+                tab.zoom_factor = 1.0;
                 tab.sleeping = false;
+                tab.suspending = false;
             } else {
                 tab.loading = true;
                 tab.blocked_count = 0;
-                if tab.sleeping {
+                if tab.sleeping || tab.suspending {
                     if let Some(wv) = tab.webview.as_ref() {
                         if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
                             unsafe {
@@ -861,6 +973,7 @@ impl BrowserHost {
                         }
                     }
                     tab.sleeping = false;
+                    tab.suspending = false;
                 }
             }
         }
@@ -908,23 +1021,31 @@ impl BrowserHost {
             },
         ));
 
-        let create_res = if self.incognito {
-            if let Ok(env10) = self.env.cast::<ICoreWebView2Environment10>() {
-                unsafe {
+        let create_res: Result<(), String> = if self.incognito {
+            match self.env.cast::<ICoreWebView2Environment10>() {
+                Ok(env10) => unsafe {
                     env10
                         .CreateCoreWebView2ControllerOptions()
                         .and_then(|opts| {
                             opts.SetIsInPrivateModeEnabled(true)?;
                             env10.CreateCoreWebView2ControllerWithOptions(
-                                self.hwnd, &opts, &handler,
+                                self.content_host_hwnd,
+                                &opts,
+                                &handler,
                             )
                         })
-                }
-            } else {
-                unsafe { self.env.CreateCoreWebView2Controller(self.hwnd, &handler) }
+                        .map_err(|e| format!("Gizli mod (InPrivate) başlatılamadı: {e}"))
+                },
+                Err(e) => Err(format!(
+                    "WebView2 InPrivate arabirimi desteklenmiyor (normal moda düşülmedi): {e}"
+                )),
             }
         } else {
-            unsafe { self.env.CreateCoreWebView2Controller(self.hwnd, &handler) }
+            unsafe {
+                self.env
+                    .CreateCoreWebView2Controller(self.content_host_hwnd, &handler)
+                    .map_err(|e| format!("Sekme başlatılamadı: {e}"))
+            }
         };
 
         if let Err(err) = create_res {
@@ -932,7 +1053,7 @@ impl BrowserHost {
                 tab.creating = false;
                 tab.loading = false;
             }
-            self.send_toast(&format!("Sekme başlatılamadı: {err}"), "error");
+            self.send_toast(&err, "error");
         }
     }
 
@@ -943,6 +1064,16 @@ impl BrowserHost {
             }
             return;
         };
+
+        // If the tab navigated to an internal rust:// URL while creation was in-flight, close immediately.
+        if is_internal_url(&self.tabs[tab_idx].url) {
+            self.tabs[tab_idx].creating = false;
+            self.tabs[tab_idx].pending_navigate = None;
+            unsafe {
+                let _ = controller.Close();
+            }
+            return;
+        }
 
         let Ok(webview) = (unsafe { controller.CoreWebView2() }) else {
             self.tabs[tab_idx].creating = false;
@@ -1575,24 +1706,47 @@ impl BrowserHost {
                 }
                 PendingComEvent::AdBlocked { tab_id } => {
                     self.total_blocked = self.total_blocked.saturating_add(1);
+                    let mut tab_blocked = 0u64;
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.blocked_count = tab.blocked_count.saturating_add(1);
+                        tab_blocked = tab.blocked_count;
                     }
-                    // Push immediately when active tab blocks an ad so shield badge ticks live.
-                    if tab_id == self.active_tab_id {
-                        should_push = true;
-                    } else {
-                        self.state_dirty = true;
+                    // Coalesce high-frequency adblock counters via lightweight delta (throttled ~200ms).
+                    self.state_dirty = true;
+                    let now = Instant::now();
+                    let can_emit = self
+                        .last_adblock_emit
+                        .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(DELTA_THROTTLE_MS));
+                    if can_emit && tab_id == self.active_tab_id {
+                        self.last_adblock_emit = Some(now);
+                        self.send_adblock_delta(tab_id, tab_blocked, self.total_blocked);
                     }
                 }
                 PendingComEvent::TabSuspended { tab_id, success } => {
-                    if success {
-                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            if tab.id != self.active_tab_id {
+                    let mut resumed_active = false;
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.suspending = false;
+                        if success {
+                            if tab.id == self.active_tab_id {
+                                // Race resolved: user activated this tab while TrySuspend was in-flight.
+                                if let Some(wv) = tab.webview.as_ref() {
+                                    if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                                        unsafe {
+                                            let _ = wv3.Resume();
+                                        }
+                                    }
+                                }
+                                tab.sleeping = false;
+                                resumed_active = true;
+                                should_push = true;
+                            } else {
                                 tab.sleeping = true;
                                 should_push = true;
                             }
                         }
+                    }
+                    if resumed_active {
+                        self.sync_active_tab_visibility_and_bounds();
                     }
                 }
                 PendingComEvent::DownloadStarted { item, operation } => {
@@ -1609,22 +1763,38 @@ impl BrowserHost {
                     total_bytes,
                     state,
                 } => {
+                    let mut progress_delta: Option<(String, u64, u64, String)> = None;
                     if let Some(existing) = self.store.downloads.iter_mut().find(|d| d.id == id) {
                         existing.received_bytes = received_bytes;
                         if total_bytes > 0 {
                             existing.total_bytes = total_bytes;
                         }
                         let became_done = existing.state != "completed" && state == "completed";
+                        let terminal = state == "completed" || state == "interrupted";
                         let fname = existing.filename.clone();
+                        let tot = existing.total_bytes;
                         existing.state = state.clone();
-                        if state == "completed" || state == "interrupted" {
+                        if terminal {
                             self.active_downloads.remove(&id);
                             self.save_store();
+                            should_push = true;
+                        } else {
+                            self.state_dirty = true;
+                            let now = Instant::now();
+                            let can_emit = self.last_download_emit.is_none_or(|t| {
+                                now.duration_since(t) >= Duration::from_millis(DELTA_THROTTLE_MS)
+                            });
+                            if can_emit {
+                                self.last_download_emit = Some(now);
+                                progress_delta = Some((id, received_bytes, tot, state));
+                            }
                         }
                         if became_done {
                             self.send_toast(&format!("İndirme tamamlandı: {fname}"), "success");
                         }
-                        should_push = true;
+                    }
+                    if let Some((dl_id, recv, tot, st)) = progress_delta {
+                        self.send_download_delta(&dl_id, recv, tot, &st);
                     }
                 }
                 PendingComEvent::ExtensionsListLoaded { extensions } => {
@@ -1635,6 +1805,16 @@ impl BrowserHost {
                     self.cws_installing = None;
                     match result {
                         Ok(ext) => {
+                            let mut id_pw = PWSTR::null();
+                            if unsafe { ext.Id(&mut id_pw) }.is_ok() {
+                                let ext_id = take_pwstr(id_pw);
+                                if !ext_id.is_empty() {
+                                    self.ext_path_map.insert(ext_id, path.clone());
+                                    if !self.incognito {
+                                        save_extension_path_map(&self.data_dir, &self.ext_path_map);
+                                    }
+                                }
+                            }
                             let mut name_pw = PWSTR::null();
                             let name = if unsafe { ext.Name(&mut name_pw) }.is_ok() {
                                 take_pwstr(name_pw)
@@ -1653,7 +1833,16 @@ impl BrowserHost {
                     }
                     should_push = true;
                 }
-                PendingComEvent::ExtensionActionDone { toast, refresh } => {
+                PendingComEvent::ExtensionActionDone {
+                    toast,
+                    refresh,
+                    removed_ext_id,
+                } => {
+                    if let Some(ext_id) = removed_ext_id {
+                        if self.ext_path_map.remove(&ext_id).is_some() && !self.incognito {
+                            save_extension_path_map(&self.data_dir, &self.ext_path_map);
+                        }
+                    }
                     if let Some((msg, lvl)) = toast {
                         self.send_toast(&msg, &lvl);
                     }
@@ -1691,8 +1880,11 @@ impl BrowserHost {
 
     fn refresh_extensions(&mut self) {
         let disk_exts = scan_installed_extensions(&self.extensions_dir);
+        self.disk_ext_by_path.clear();
         self.disk_ext_by_name.clear();
         for ext in &disk_exts {
+            self.disk_ext_by_path
+                .insert(normalize_path_key(&ext.path), ext.clone());
             self.disk_ext_by_name
                 .insert(ext.name.to_ascii_lowercase(), ext.clone());
         }
@@ -1737,6 +1929,7 @@ impl BrowserHost {
         self.ext_handles.clear();
         let mut ui_items = Vec::new();
         let mut loaded_names: HashSet<String> = HashSet::new();
+        let mut loaded_paths: HashSet<String> = HashSet::new();
 
         for ext in extensions {
             let mut id_pw = PWSTR::null();
@@ -1758,14 +1951,37 @@ impl BrowserHost {
 
             let key = name.to_ascii_lowercase();
             loaded_names.insert(key.clone());
-            let disk_meta = self.disk_ext_by_name.get(&key);
+
+            // Prefer persisted ext_id -> disk_path mapping (i18n-safe), falling back to folder/name match.
+            let mapped_meta: Option<InstalledExtension> = self
+                .ext_path_map
+                .get(&id)
+                .and_then(|p| {
+                    let norm = normalize_path_key(p);
+                    self.disk_ext_by_path
+                        .get(&norm)
+                        .cloned()
+                        .or_else(|| read_extension_manifest(p, &id).ok())
+                })
+                .or_else(|| self.disk_ext_by_name.get(&key).cloned());
+
+            if let Some(meta) = mapped_meta.as_ref() {
+                loaded_paths.insert(normalize_path_key(&meta.path));
+            }
 
             ui_items.push(ExtensionUiItem {
                 id: id.clone(),
                 name,
-                version: disk_meta.map(|m| m.version.clone()).unwrap_or_default(),
-                description: disk_meta.map(|m| m.description.clone()).unwrap_or_default(),
-                path: disk_meta
+                version: mapped_meta
+                    .as_ref()
+                    .map(|m| m.version.clone())
+                    .unwrap_or_default(),
+                description: mapped_meta
+                    .as_ref()
+                    .map(|m| m.description.clone())
+                    .unwrap_or_default(),
+                path: mapped_meta
+                    .as_ref()
                     .map(|m| m.path.display().to_string())
                     .unwrap_or_default(),
                 enabled: enabled_b.as_bool(),
@@ -1775,14 +1991,16 @@ impl BrowserHost {
 
         self.loaded_extensions = ui_items;
 
-        // On first load, auto-register any unpacked folders already sitting in extensions_dir
-        // that WebView2 doesn't have registered yet.
+        // On first load, auto-register any unpacked folders in extensions_dir not yet registered.
         if !self.auto_loaded_disk_exts && !self.incognito {
             self.auto_loaded_disk_exts = true;
             let missing_paths: Vec<PathBuf> = self
-                .disk_ext_by_name
+                .disk_ext_by_path
                 .values()
-                .filter(|m| !loaded_names.contains(&m.name.to_ascii_lowercase()))
+                .filter(|m| {
+                    !loaded_paths.contains(&normalize_path_key(&m.path))
+                        && !loaded_names.contains(&m.name.to_ascii_lowercase())
+                })
                 .map(|m| m.path.clone())
                 .collect();
             for p in missing_paths {
@@ -2188,6 +2406,7 @@ impl BrowserHost {
                             queue.borrow_mut().push(PendingComEvent::ExtensionActionDone {
                                 toast,
                                 refresh: true,
+                                removed_ext_id: None,
                             });
                             let _ = proxy.send_event(UserEvent::DrainPendingCom);
                             Ok(())
@@ -2200,15 +2419,21 @@ impl BrowserHost {
             }
             ChromeCommand::RemoveExtension { id } => {
                 let disk_path = self
-                    .loaded_extensions
-                    .iter()
-                    .find(|e| e.id == id)
-                    .map(|e| PathBuf::from(&e.path))
+                    .ext_path_map
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| {
+                        self.loaded_extensions
+                            .iter()
+                            .find(|e| e.id == id)
+                            .map(|e| PathBuf::from(&e.path))
+                    })
                     .filter(|p| !p.as_os_str().is_empty() && p.starts_with(&self.extensions_dir));
 
                 if let Some(ext) = self.ext_handles.get(&id) {
                     let queue = Rc::clone(&self.pending_com);
                     let proxy = self.proxy.clone();
+                    let removed_id = id.clone();
                     let handler = BrowserExtensionRemoveCompletedHandler::create(Box::new(
                         move |hr| {
                             if hr.is_ok() {
@@ -2224,6 +2449,7 @@ impl BrowserHost {
                             queue.borrow_mut().push(PendingComEvent::ExtensionActionDone {
                                 toast,
                                 refresh: true,
+                                removed_ext_id: hr.is_ok().then_some(removed_id),
                             });
                             let _ = proxy.send_event(UserEvent::DrainPendingCom);
                             Ok(())
@@ -2232,8 +2458,13 @@ impl BrowserHost {
                     unsafe {
                         let _ = ext.Remove(&handler);
                     }
-                } else if let Some(p) = disk_path {
-                    let _ = std::fs::remove_dir_all(p);
+                } else {
+                    if let Some(p) = disk_path {
+                        let _ = std::fs::remove_dir_all(p);
+                    }
+                    if self.ext_path_map.remove(&id).is_some() && !self.incognito {
+                        save_extension_path_map(&self.data_dir, &self.ext_path_map);
+                    }
                     self.refresh_extensions();
                     self.push_state();
                 }
@@ -2321,6 +2552,9 @@ impl BrowserHost {
 
     fn go_back_active(&self) {
         if let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab_id) {
+            if is_internal_url(&tab.url) {
+                return;
+            }
             if let Some(wv) = tab.webview.as_ref() {
                 unsafe {
                     let _ = wv.GoBack();
@@ -2331,6 +2565,9 @@ impl BrowserHost {
 
     fn go_forward_active(&self) {
         if let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab_id) {
+            if is_internal_url(&tab.url) {
+                return;
+            }
             if let Some(wv) = tab.webview.as_ref() {
                 unsafe {
                     let _ = wv.GoForward();
@@ -2340,7 +2577,11 @@ impl BrowserHost {
     }
 
     fn reload_or_stop_active(&mut self) {
+        let mut changed = false;
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == self.active_tab_id) {
+            if is_internal_url(&tab.url) {
+                return;
+            }
             if let Some(wv) = tab.webview.as_ref() {
                 unsafe {
                     if tab.loading {
@@ -2350,24 +2591,30 @@ impl BrowserHost {
                         let _ = wv.Reload();
                     }
                 }
+                changed = true;
             }
         }
-        self.push_state();
+        if changed {
+            self.push_state();
+        }
     }
 
     fn adjust_active_zoom(&mut self, delta: f64) {
-        let current = self
-            .tabs
-            .iter()
-            .find(|t| t.id == self.active_tab_id)
-            .map(|t| t.zoom_factor)
-            .unwrap_or(1.0);
-        let next = ((current + delta) * 10.0).round() / 10.0;
+        let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab_id) else {
+            return;
+        };
+        if is_internal_url(&tab.url) {
+            return;
+        }
+        let next = ((tab.zoom_factor + delta) * 10.0).round() / 10.0;
         self.set_active_zoom(next.clamp(MIN_ZOOM, MAX_ZOOM));
     }
 
     fn set_active_zoom(&mut self, zoom: f64) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == self.active_tab_id) {
+            if is_internal_url(&tab.url) {
+                return;
+            }
             tab.zoom_factor = zoom;
             if let Some(ctrl) = tab.controller.as_ref() {
                 unsafe {
@@ -2380,6 +2627,9 @@ impl BrowserHost {
 
     fn open_active_devtools(&self) {
         if let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab_id) {
+            if is_internal_url(&tab.url) {
+                return;
+            }
             if let Some(wv) = tab.webview.as_ref() {
                 unsafe {
                     let _ = wv.OpenDevToolsWindow();
@@ -2396,6 +2646,9 @@ impl BrowserHost {
         let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab_id) else {
             return;
         };
+        if is_internal_url(&tab.url) {
+            return;
+        }
         let Some(wv) = tab.webview.as_ref() else {
             return;
         };
@@ -2412,6 +2665,9 @@ impl BrowserHost {
         let Some(tab) = self.tabs.iter().find(|t| t.id == self.active_tab_id) else {
             return;
         };
+        if is_internal_url(&tab.url) {
+            return;
+        }
         let Some(wv) = tab.webview.as_ref() else {
             return;
         };
@@ -2567,6 +2823,39 @@ impl BrowserHost {
             "action": "toast",
             "message": message,
             "level": level,
+        });
+        let h = HSTRING::from(payload.to_string());
+        unsafe {
+            let _ = self.shell_webview.PostWebMessageAsJson(&h);
+        }
+    }
+
+    fn send_adblock_delta(&self, tab_id: u64, tab_blocked: u64, total_blocked: u64) {
+        if !self.ui_ready {
+            return;
+        }
+        let payload = serde_json::json!({
+            "type": "adblockDelta",
+            "tabId": tab_id,
+            "tabBlocked": tab_blocked,
+            "totalBlocked": total_blocked,
+        });
+        let h = HSTRING::from(payload.to_string());
+        unsafe {
+            let _ = self.shell_webview.PostWebMessageAsJson(&h);
+        }
+    }
+
+    fn send_download_delta(&self, id: &str, received_bytes: u64, total_bytes: u64, state: &str) {
+        if !self.ui_ready {
+            return;
+        }
+        let payload = serde_json::json!({
+            "type": "downloadDelta",
+            "id": id,
+            "receivedBytes": received_bytes,
+            "totalBytes": total_bytes,
+            "state": state,
         });
         let h = HSTRING::from(payload.to_string());
         unsafe {
@@ -2971,6 +3260,158 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+unsafe extern "system" fn host_container_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn create_host_containers(parent: HWND, width: i32, height: i32) -> Result<(HWND, HWND), String> {
+    let class_name = w!("RustBrowserHostContainer");
+    let hinst: HINSTANCE = unsafe {
+        GetModuleHandleW(None)
+            .map(HINSTANCE::from)
+            .unwrap_or_default()
+    };
+
+    HOST_CLASS_INIT.call_once(|| unsafe {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(host_container_wndproc),
+            hInstance: hinst,
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+    });
+
+    let shell_host = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("RustBrowserShellHost"),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            0,
+            0,
+            width.max(1),
+            height.max(1),
+            Some(parent),
+            None,
+            Some(hinst),
+            None,
+        )
+        .map_err(|e| format!("shell_host_hwnd oluşturulamadı: {e}"))?
+    };
+
+    let content_host = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("RustBrowserContentHost"),
+            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            0,
+            0,
+            1,
+            1,
+            Some(parent),
+            None,
+            Some(hinst),
+            None,
+        )
+        .map_err(|e| {
+            let _ = DestroyWindow(shell_host);
+            format!("content_host_hwnd oluşturulamadı: {e}")
+        })?
+    };
+
+    unsafe {
+        let _ = SetWindowPos(
+            shell_host,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            width.max(1),
+            height.max(1),
+            SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            content_host,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+
+    Ok((shell_host, content_host))
+}
+
+fn compute_physical_content_rect_for(
+    content_rect: LogicalRect,
+    phys_size: (u32, u32),
+    scale_factor: f64,
+    maximized: bool,
+) -> RECT {
+    let s = if scale_factor > 0.0 { scale_factor } else { 1.0 };
+    let max_w = phys_size.0 as i32;
+    let max_h = phys_size.1 as i32;
+    let edge_px = if maximized {
+        0
+    } else {
+        (FRAMELESS_RESIZE_EDGE_DIP * s).ceil() as i32
+    };
+
+    let raw_left = (content_rect.x * s).round() as i32;
+    let raw_top = (content_rect.y * s).round() as i32;
+    let raw_right = ((content_rect.x + content_rect.width) * s).round() as i32;
+    let raw_bottom = ((content_rect.y + content_rect.height) * s).round() as i32;
+
+    let min_left = edge_px.min(max_w);
+    let max_right = (max_w - edge_px).max(min_left);
+    let max_bottom = (max_h - edge_px).max(0);
+
+    let left = raw_left.clamp(min_left, max_right);
+    let top = raw_top.clamp(0, max_bottom);
+    let right = raw_right.clamp(left, max_right);
+    let bottom = raw_bottom.clamp(top, max_bottom);
+
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn normalize_path_key(path: &Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.to_string_lossy().to_ascii_lowercase()
+}
+
+fn load_extension_path_map(data_dir: &Path) -> HashMap<String, PathBuf> {
+    let path = data_dir.join("extensions_map.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HashMap<String, PathBuf>>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_extension_path_map(data_dir: &Path, map: &HashMap<String, PathBuf>) {
+    let target = data_dir.join("extensions_map.json");
+    let tmp = data_dir.join(format!("extensions_map.json.tmp.{}", std::process::id()));
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        if std::fs::write(&tmp, json.as_bytes()).is_ok()
+            && std::fs::rename(&tmp, &target).is_err()
+        {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2996,5 +3437,44 @@ mod tests {
         assert_eq!(default_title_for_url("rust://settings"), "Ayarlar");
         assert_eq!(default_title_for_url("rust://extensions"), "Uzantılar");
         assert_eq!(default_title_for_url("https://github.com/rust-lang"), "github.com");
+    }
+
+    #[test]
+    fn content_rect_preserves_frameless_resize_edges_when_not_maximized() {
+        let logical = LogicalRect {
+            x: 0.0,
+            y: 82.0,
+            width: 1000.0,
+            height: 718.0,
+        };
+        let unmax = compute_physical_content_rect_for(logical, (1500, 1200), 1.5, false);
+        assert_eq!(unmax.left, 6);
+        assert_eq!(unmax.top, 123);
+        assert_eq!(unmax.right, 1494);
+        assert_eq!(unmax.bottom, 1194);
+
+        let max = compute_physical_content_rect_for(logical, (1500, 1200), 1.5, true);
+        assert_eq!(max.left, 0);
+        assert_eq!(max.top, 123);
+        assert_eq!(max.right, 1500);
+        assert_eq!(max.bottom, 1200);
+    }
+
+    #[test]
+    fn extension_path_map_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "kb_app_ext_map_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut map = HashMap::new();
+        map.insert(
+            "cjpalhdlnbpafiamejdnhcphjbkeiagm".to_string(),
+            dir.join("Extensions").join("cjpalhdlnbpafiamejdnhcphjbkeiagm"),
+        );
+        save_extension_path_map(&dir, &map);
+        let loaded = load_extension_path_map(&dir);
+        assert_eq!(loaded, map);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

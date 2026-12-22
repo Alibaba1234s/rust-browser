@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kb-core", "crates/kb-adblock"]
+members = ["crates/kb-core", "crates/kb-adblock", "crates/kb-crx"]
 
 [workspace.package]
 version = "0.1.0"

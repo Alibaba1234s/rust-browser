@@ -275,6 +275,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "kb-adblock"
+version = "0.1.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "kb-core"
 version = "0.1.0"
 dependencies = [

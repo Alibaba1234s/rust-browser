@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="tr" data-theme="dark" data-layout="horizontal">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rust Browser</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- Frameless window resize edges (disabled when maximized) -->
+  <div class="resize-edges" id="resize-edges">
+    <div class="edge edge-n" data-dir="n"></div>
+    <div class="edge edge-s" data-dir="s"></div>
+    <div class="edge edge-e" data-dir="e"></div>
+    <div class="edge edge-w" data-dir="w"></div>
+    <div class="edge edge-ne" data-dir="ne"></div>
+    <div class="edge edge-nw" data-dir="nw"></div>
+    <div class="edge edge-se" data-dir="se"></div>
+    <div class="edge edge-sw" data-dir="sw"></div>
+  </div>
+
+  <div class="browser-shell" id="browser-shell">
+    <!-- Top Titlebar + Horizontal Tab Strip -->
+    <header class="titlebar" id="titlebar">
+      <div class="brand-cluster">
+        <button class="brand-mark" id="btn-layout-quick" title="Sekme düzenini değiştir (Yatay / Dikey)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/>
+            <path d="M12 3a9 9 0 0 1 6.36 15.36"/>
+            <circle cx="12" cy="12" r="3"/>
+          </svg>
+        </button>
+        <span class="brand-title-vertical">Rust Browser</span>
+        <span class="incognito-badge hidden" id="incognito-badge">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 12h20"/>
+            <path d="M5 12 7 5h10l2 7"/>
+            <circle cx="8" cy="17" r="3"/>
+            <circle cx="16" cy="17" r="3"/>
+            <path d="M11 17h2"/>
+          </svg>
+          <span>Gizli</span>
+        </span>
+      </div>
+
+      <!-- Horizontal Tab Strip -->
+      <div class="tabstrip-horizontal" id="tabstrip-horizontal">
+        <div class="tabs-scroll" id="tabs-horizontal-list" role="tablist"></div>
+        <button class="icon-btn new-tab-btn" id="btn-new-tab-top" title="Yeni sekme (Ctrl+T)">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+            <path d="M12 5v14M5 12h14"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Draggable Titlebar Spacer -->
+      <div class="titlebar-drag" id="titlebar-drag"></div>
+
+      <!-- Native Window Controls -->
+      <div class="window-controls">
+        <button class="win-btn" id="btn-win-min" title="Simge durumuna küçült" aria-label="Küçült">
+          <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2 6h8" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button class="win-btn" id="btn-win-max" title="Ekranı kapla" aria-label="Ekranı kapla">
+          <svg id="icon-win-max" width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="2" y="2" width="8" height="8" rx="1" stroke="currentColor" stroke-width="1.2"/></svg>
+          <svg id="icon-win-restore" class="hidden" width="12" height="12" viewBox="0 0 12 12" fill="none"><rect x="2" y="3.5" width="6.5" height="6.5" rx="0.8" stroke="currentColor" stroke-width="1.15"/><path d="M4 3.5V2.2a.7.7 0 0 1 .7-.7h5.1a.7.7 0 0 1 .7.7v5.1a.7.7 0 0 1-.7.7H8.5" stroke="currentColor" stroke-width="1.15"/></svg>
+        </button>
+        <button class="win-btn win-close" id="btn-win-close" title="Kapat" aria-label="Kapat">
+          <svg width="12" height="12" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Navigation Toolbar -->
+    <div class="toolbar" id="toolbar">
+      <div class="nav-group">
+        <button class="icon-btn" id="btn-back" title="Geri (Alt+Sol)" disabled>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-forward" title="İleri (Alt+Sağ)" disabled>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-reload" title="Yenile (Ctrl+R)">
+          <svg id="icon-reload" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          <svg id="icon-stop" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+        </button>
+        <button class="icon-btn" id="btn-home" title="Ana sayfa">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/></svg>
+        </button>
+      </div>
+
+      <!-- Unified Omnibox -->
+      <div class="omnibox-wrap" id="omnibox-wrap">
+        <span class="omnibox-sec-icon" id="omnibox-sec-icon" title="Bağlantı durumu">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+        </span>
+        <input
+          type="text"
+          id="omnibox-input"
+          class="omnibox-input"
+          placeholder="Web'de arayın veya adres yazın"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <div class="omnibox-actions">
+          <button class="zoom-chip hidden" id="btn-zoom-chip" title="Yakınlaştırmayı sıfırla (Ctrl+0)">100%</button>
+          <button class="icon-btn small" id="btn-bookmark" title="Bu sayfayı yer imlerine ekle (Ctrl+D)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
+          </button>
+          <button class="shield-btn" id="btn-shield" title="Reklam Engelleyici ve Gizlilik">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <span class="shield-count" id="shield-count">0</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Right Action Cluster -->
+      <div class="toolbar-right">
+        <button class="icon-btn action-with-dot" id="btn-downloads" title="İndirilenler (Ctrl+J)">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+          <span class="active-dot hidden" id="downloads-dot"></span>
+        </button>
+        <button class="icon-btn" id="btn-extensions" title="Uzantılar">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
+        </button>
+        <button class="ram-pill" id="btn-ram-pill" title="Canlı bellek kullanımı ve sekme uyutma">
+          <span class="ram-dot"></span>
+          <span id="ram-text">0 MB</span>
+        </button>
+        <button class="icon-btn" id="btn-menu" title="Rust Browser Menüsü">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="12" cy="19" r="1.75"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <!-- Main Workspace (Vertical Sidebar + Right Column) -->
+    <div class="workspace-body">
+      <!-- Vertical Tab Sidebar (shown only in vertical layout) -->
+      <aside class="sidebar-vertical" id="sidebar-vertical">
+        <div class="sidebar-pinned-grid" id="tabs-vertical-pinned"></div>
+        <div class="sidebar-tabs-list" id="tabs-vertical-list" role="tablist"></div>
+        <div class="sidebar-footer">
+          <button class="sidebar-new-tab-btn" id="btn-new-tab-side">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <span>Yeni Sekme</span>
+          </button>
+        </div>
+      </aside>
+
+      <!-- Content Stack -->
+      <div class="main-column">
+        <!-- Bookmarks Bar -->
+        <div class="bookmarks-bar hidden" id="bookmarks-bar">
+          <div class="bookmarks-items" id="bookmarks-items"></div>
+          <button class="bm-all-btn" id="btn-bm-all" title="Tüm yer imleri">Tümü</button>
+        </div>
+
+        <!-- Chrome Web Store Detection Banner -->
+        <div class="cws-banner hidden" id="cws-banner">
+          <div class="cws-banner-left">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+            <span id="cws-banner-text">Chrome Web Mağazası uzantısı algılandı — Rust Browser'a Kur</span>
+          </div>
+          <div class="cws-banner-actions">
+            <button class="btn-primary small" id="btn-cws-install">Kur</button>
+            <button class="icon-btn small" id="btn-cws-dismiss" title="Gizle">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Find-in-page Bar -->
+        <div class="find-bar hidden" id="find-bar">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <input type="text" id="find-input" class="find-input" placeholder="Sayfada bul..." autocomplete="off" />
+          <button class="icon-btn small" id="btn-find-prev" title="Önceki (Shift+Enter)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m18 15-6-6-6 6"/></svg>
+          </button>
+          <button class="icon-btn small" id="btn-find-next" title="Sonraki (Enter)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <button class="icon-btn small" id="btn-find-close" title="Kapat (Esc)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+
+        <!-- Non-clipping Toast Strip -->
+        <div class="toast-strip hidden" id="toast-strip">
+          <span class="toast-dot" id="toast-dot"></span>
+          <span id="toast-text"></span>
+        </div>
+
+        <!-- Viewport Row: Content Viewport + Docked Right Side Panel -->
+        <div class="viewport-row">
+          <main class="content-viewport" id="content-viewport">
+            <!-- Internal rust:// Page Host -->
+            <div class="internal-page hidden" id="internal-page"></div>
+
+            <!-- Unclipped Omnibox Suggestions Overlay -->
+            <div class="omnibox-overlay hidden" id="omnibox-overlay">
+              <div class="omnibox-dropdown" id="omnibox-dropdown"></div>
+            </div>
+
+            <!-- Unclipped Tab Context Menu Overlay -->
+            <div class="context-overlay hidden" id="context-overlay">
+              <div class="context-menu" id="tab-context-menu"></div>
+            </div>
+          </main>
+
+          <!-- Docked Right Side Panel (Zero Z-Order Clipping!) -->
+          <aside class="side-panel hidden" id="side-panel">
+            <div class="side-panel-header">
+              <h2 class="side-panel-title" id="side-panel-title">Panel</h2>
+              <button class="icon-btn small" id="btn-side-panel-close" title="Kapat">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18M6 6l12 12"/></svg>
+              </button>
+            </div>
+            <div class="side-panel-body" id="side-panel-body"></div>
+          </aside>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

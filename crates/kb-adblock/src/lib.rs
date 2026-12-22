@@ -149,7 +149,11 @@ pub fn normalize_host(raw: &str) -> Option<String> {
     }
 
     let parsed = if trimmed.contains("://") {
-        Url::parse(trimmed).ok()?
+        let url = Url::parse(trimmed).ok()?;
+        if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+            return None;
+        }
+        url
     } else {
         Url::parse(&format!("http://{trimmed}")).ok()?
     };

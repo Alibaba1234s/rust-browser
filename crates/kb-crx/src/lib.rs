@@ -79,6 +79,40 @@ pub fn crx_download_url(ext_id: &str) -> String {
     )
 }
 
+fn is_windows_reserved_device_name(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn validate_zip_entry_path(
     raw_name: &str,
     enclosed: Option<PathBuf>,
@@ -103,8 +137,14 @@ fn validate_zip_entry_path(
 
     let rel_path = enclosed.ok_or_else(|| format!("Unsafe ZIP entry path: {raw_name}"))?;
     for comp in rel_path.components() {
-        if !matches!(comp, Component::Normal(_)) {
+        let Component::Normal(os_seg) = comp else {
             return Err(format!("Unsafe path component in ZIP entry: {raw_name}"));
+        };
+        let seg = os_seg.to_string_lossy();
+        if is_windows_reserved_device_name(&seg) {
+            return Err(format!(
+                "Windows reserved device name in ZIP entry: {raw_name}"
+            ));
         }
     }
 
@@ -483,6 +523,12 @@ pub fn read_extension_manifest(
         .map_err(|e| format!("Failed to read {}: {e}", manifest_path.display()))?;
     let manifest: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| format!("Invalid JSON in {}: {e}", manifest_path.display()))?;
+    if !manifest.is_object() {
+        return Err(format!(
+            "Invalid manifest in {}: expected JSON object",
+            manifest_path.display()
+        ));
+    }
 
     let default_locale = manifest.get("default_locale").and_then(|v| v.as_str());
     let needs_i18n = ["name", "description"].iter().any(|field| {
@@ -540,6 +586,9 @@ pub fn scan_installed_extensions(extensions_root: &Path) -> Vec<InstalledExtensi
         let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if dir_name.starts_with('.') {
+            continue;
+        }
         if let Ok(ext) = read_extension_manifest(&path, dir_name) {
             extensions.push(ext);
         }

@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::rc::Rc;
@@ -122,41 +123,51 @@ pub enum ShortcutAction {
 enum PendingComEvent {
     TabControllerCreated {
         tab_id: u64,
+        gen: u64,
         result: Result<ICoreWebView2Controller, String>,
     },
     NavigationStarting {
         tab_id: u64,
+        gen: u64,
         url: String,
     },
     NavigationCompleted {
         tab_id: u64,
+        gen: u64,
     },
     DomContentLoaded {
         tab_id: u64,
+        gen: u64,
     },
     SourceChanged {
         tab_id: u64,
+        gen: u64,
         url: String,
     },
     HistoryChanged {
         tab_id: u64,
+        gen: u64,
         can_back: bool,
         can_forward: bool,
     },
     TitleChanged {
         tab_id: u64,
+        gen: u64,
         title: String,
     },
     FaviconChanged {
         tab_id: u64,
+        gen: u64,
         favicon: String,
     },
     AudioChanged {
         tab_id: u64,
+        gen: u64,
         audible: bool,
     },
     MutedChanged {
         tab_id: u64,
+        gen: u64,
         muted: bool,
     },
     NewWindowRequested {
@@ -164,9 +175,11 @@ enum PendingComEvent {
     },
     AdBlocked {
         tab_id: u64,
+        gen: u64,
     },
     TabSuspended {
         tab_id: u64,
+        gen: u64,
         success: bool,
     },
     DownloadStarted {
@@ -230,6 +243,7 @@ struct Tab {
     last_active_secs: u64,
     controller: Option<ICoreWebView2Controller>,
     webview: Option<ICoreWebView2>,
+    webview_gen: u64,
     creating: bool,
     pending_navigate: Option<String>,
     lazy_unloaded: bool,
@@ -637,6 +651,7 @@ impl BrowserHost {
             last_active_secs: now_secs(),
             controller: None,
             webview: None,
+            webview_gen: 0,
             creating: false,
             pending_navigate: None,
             lazy_unloaded,
@@ -869,6 +884,7 @@ impl BrowserHost {
         };
 
         tab.suspending = true;
+        let gen = tab.webview_gen;
         unsafe {
             let _ = ctrl.SetIsVisible(false);
         }
@@ -877,6 +893,7 @@ impl BrowserHost {
         let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, is_successful| {
             queue.borrow_mut().push(PendingComEvent::TabSuspended {
                 tab_id,
+                gen,
                 success: hr.is_ok() && is_successful,
             });
             let _ = proxy.send_event(UserEvent::DrainPendingCom);
@@ -943,6 +960,8 @@ impl BrowserHost {
             }
             if is_internal {
                 // Fully close any existing WebView2 controller so media/scripts stop immediately.
+                tab.webview_gen = tab.webview_gen.wrapping_add(1);
+                tab.shared_url = Arc::new(RwLock::new(url.clone()));
                 if let Some(ctrl) = tab.controller.take() {
                     unsafe {
                         let _ = ctrl.Close();
@@ -1003,6 +1022,8 @@ impl BrowserHost {
             return;
         }
         tab.creating = true;
+        tab.webview_gen = tab.webview_gen.wrapping_add(1);
+        let gen = tab.webview_gen;
 
         let queue = Rc::clone(&self.pending_com);
         let proxy = self.proxy.clone();
@@ -1013,9 +1034,11 @@ impl BrowserHost {
                     (Err(e), _) => Err(format!("WebView2 controller error: {e}")),
                     (Ok(()), None) => Err("WebView2 controller was null".to_string()),
                 };
-                queue
-                    .borrow_mut()
-                    .push(PendingComEvent::TabControllerCreated { tab_id, result });
+                queue.borrow_mut().push(PendingComEvent::TabControllerCreated {
+                    tab_id,
+                    gen,
+                    result,
+                });
                 let _ = proxy.send_event(UserEvent::DrainPendingCom);
                 Ok(())
             },
@@ -1057,7 +1080,12 @@ impl BrowserHost {
         }
     }
 
-    fn attach_tab_controller(&mut self, tab_id: u64, controller: ICoreWebView2Controller) {
+    fn attach_tab_controller(
+        &mut self,
+        tab_id: u64,
+        gen: u64,
+        controller: ICoreWebView2Controller,
+    ) {
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             unsafe {
                 let _ = controller.Close();
@@ -1065,10 +1093,12 @@ impl BrowserHost {
             return;
         };
 
-        // If the tab navigated to an internal rust:// URL while creation was in-flight, close immediately.
-        if is_internal_url(&self.tabs[tab_idx].url) {
-            self.tabs[tab_idx].creating = false;
-            self.tabs[tab_idx].pending_navigate = None;
+        // If generation changed or the tab navigated to an internal rust:// URL while creation was in-flight, close immediately.
+        if self.tabs[tab_idx].webview_gen != gen || is_internal_url(&self.tabs[tab_idx].url) {
+            if self.tabs[tab_idx].webview_gen == gen {
+                self.tabs[tab_idx].creating = false;
+                self.tabs[tab_idx].pending_navigate = None;
+            }
             unsafe {
                 let _ = controller.Close();
             }
@@ -1175,7 +1205,7 @@ impl BrowserHost {
                         }
                         queue
                             .borrow_mut()
-                            .push(PendingComEvent::AdBlocked { tab_id });
+                            .push(PendingComEvent::AdBlocked { tab_id, gen });
                         let _ = proxy.send_event(UserEvent::DrainPendingCom);
                     }
                 }
@@ -1202,7 +1232,7 @@ impl BrowserHost {
                         }
                         queue
                             .borrow_mut()
-                            .push(PendingComEvent::NavigationStarting { tab_id, url });
+                            .push(PendingComEvent::NavigationStarting { tab_id, gen, url });
                         let _ = proxy.send_event(UserEvent::DrainPendingCom);
                     }
                 }
@@ -1222,7 +1252,7 @@ impl BrowserHost {
             let handler = DOMContentLoadedEventHandler::create(Box::new(move |_, _| {
                 queue
                     .borrow_mut()
-                    .push(PendingComEvent::DomContentLoaded { tab_id });
+                    .push(PendingComEvent::DomContentLoaded { tab_id, gen });
                 let _ = proxy.send_event(UserEvent::DrainPendingCom);
                 Ok(())
             }));
@@ -1239,7 +1269,7 @@ impl BrowserHost {
             let handler = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
                 queue
                     .borrow_mut()
-                    .push(PendingComEvent::NavigationCompleted { tab_id });
+                    .push(PendingComEvent::NavigationCompleted { tab_id, gen });
                 let _ = proxy.send_event(UserEvent::DrainPendingCom);
                 Ok(())
             }));
@@ -1264,7 +1294,7 @@ impl BrowserHost {
                         }
                         queue
                             .borrow_mut()
-                            .push(PendingComEvent::SourceChanged { tab_id, url });
+                            .push(PendingComEvent::SourceChanged { tab_id, gen, url });
                         let _ = proxy.send_event(UserEvent::DrainPendingCom);
                     }
                 }
@@ -1290,6 +1320,7 @@ impl BrowserHost {
                     }
                     queue.borrow_mut().push(PendingComEvent::HistoryChanged {
                         tab_id,
+                        gen,
                         can_back: can_back.as_bool(),
                         can_forward: can_forward.as_bool(),
                     });
@@ -1314,7 +1345,7 @@ impl BrowserHost {
                         let title = take_pwstr(title_pwstr);
                         queue
                             .borrow_mut()
-                            .push(PendingComEvent::TitleChanged { tab_id, title });
+                            .push(PendingComEvent::TitleChanged { tab_id, gen, title });
                         let _ = proxy.send_event(UserEvent::DrainPendingCom);
                     }
                 }
@@ -1338,7 +1369,7 @@ impl BrowserHost {
                             let favicon = take_pwstr(fav_pwstr);
                             queue
                                 .borrow_mut()
-                                .push(PendingComEvent::FaviconChanged { tab_id, favicon });
+                                .push(PendingComEvent::FaviconChanged { tab_id, gen, favicon });
                             let _ = proxy.send_event(UserEvent::DrainPendingCom);
                         }
                     }
@@ -1363,6 +1394,7 @@ impl BrowserHost {
                             if unsafe { inner.IsDocumentPlayingAudio(&mut playing) }.is_ok() {
                                 queue_a.borrow_mut().push(PendingComEvent::AudioChanged {
                                     tab_id,
+                                    gen,
                                     audible: playing.as_bool(),
                                 });
                                 let _ = proxy_a.send_event(UserEvent::DrainPendingCom);
@@ -1385,6 +1417,7 @@ impl BrowserHost {
                         if unsafe { inner.IsMuted(&mut muted) }.is_ok() {
                             queue_m.borrow_mut().push(PendingComEvent::MutedChanged {
                                 tab_id,
+                                gen,
                                 muted: muted.as_bool(),
                             });
                             let _ = proxy_m.send_event(UserEvent::DrainPendingCom);
@@ -1605,32 +1638,75 @@ impl BrowserHost {
 
         for ev in events {
             match ev {
-                PendingComEvent::TabControllerCreated { tab_id, result } => match result {
-                    Ok(ctrl) => self.attach_tab_controller(tab_id, ctrl),
-                    Err(e) => {
-                        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            tab.creating = false;
-                            tab.loading = false;
+                PendingComEvent::TabControllerCreated {
+                    tab_id,
+                    gen,
+                    result,
+                } => {
+                    let gen_matches = self
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == tab_id && t.webview_gen == gen);
+                    if !gen_matches {
+                        if let Ok(ctrl) = result {
+                            unsafe {
+                                let _ = ctrl.Close();
+                            }
                         }
-                        self.send_toast(&format!("WebView2 hatası: {e}"), "error");
-                        should_push = true;
+                        continue;
                     }
-                },
-                PendingComEvent::NavigationStarting { tab_id, url } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    match result {
+                        Ok(ctrl) => self.attach_tab_controller(tab_id, gen, ctrl),
+                        Err(e) => {
+                            if let Some(tab) = self
+                                .tabs
+                                .iter_mut()
+                                .find(|t| t.id == tab_id && t.webview_gen == gen)
+                            {
+                                tab.creating = false;
+                                tab.loading = false;
+                            }
+                            self.send_toast(&format!("WebView2 hatası: {e}"), "error");
+                            should_push = true;
+                        }
+                    }
+                }
+                PendingComEvent::NavigationStarting { tab_id, gen, url } => {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         tab.url = url;
                         tab.loading = true;
                         tab.blocked_count = 0;
                         should_push = true;
                     }
                 }
-                PendingComEvent::DomContentLoaded { tab_id } => {
-                    self.inject_cosmetic_adblock(tab_id);
+                PendingComEvent::DomContentLoaded { tab_id, gen } => {
+                    if self
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
+                        self.inject_cosmetic_adblock(tab_id);
+                    }
                 }
-                PendingComEvent::NavigationCompleted { tab_id } => {
+                PendingComEvent::NavigationCompleted { tab_id, gen } => {
+                    if !self
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
+                        continue;
+                    }
                     self.inject_cosmetic_adblock(tab_id);
                     let mut visit_record: Option<(String, String)> = None;
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         tab.loading = false;
                         if !is_internal_url(&tab.url) {
                             visit_record = Some((tab.url.clone(), tab.title.clone()));
@@ -1644,26 +1720,39 @@ impl BrowserHost {
                         }
                     }
                 }
-                PendingComEvent::SourceChanged { tab_id, url } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                PendingComEvent::SourceChanged { tab_id, gen, url } => {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         tab.url = url;
                         should_push = true;
                     }
                 }
                 PendingComEvent::HistoryChanged {
                     tab_id,
+                    gen,
                     can_back,
                     can_forward,
                 } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         tab.can_go_back = can_back;
                         tab.can_go_forward = can_forward;
                         should_push = true;
                     }
                 }
-                PendingComEvent::TitleChanged { tab_id, title } => {
+                PendingComEvent::TitleChanged { tab_id, gen, title } => {
                     let mut update_history: Option<(String, String)> = None;
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         if !title.trim().is_empty() {
                             tab.title = title.clone();
                             if !is_internal_url(&tab.url) {
@@ -1682,20 +1771,40 @@ impl BrowserHost {
                         }
                     }
                 }
-                PendingComEvent::FaviconChanged { tab_id, favicon } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                PendingComEvent::FaviconChanged {
+                    tab_id,
+                    gen,
+                    favicon,
+                } => {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         tab.favicon = favicon;
                         should_push = true;
                     }
                 }
-                PendingComEvent::AudioChanged { tab_id, audible } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                PendingComEvent::AudioChanged {
+                    tab_id,
+                    gen,
+                    audible,
+                } => {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         tab.audible = audible;
                         should_push = true;
                     }
                 }
-                PendingComEvent::MutedChanged { tab_id, muted } => {
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                PendingComEvent::MutedChanged { tab_id, gen, muted } => {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         tab.muted = muted;
                         should_push = true;
                     }
@@ -1704,13 +1813,17 @@ impl BrowserHost {
                     let id = self.create_tab_entry(&url, false, false);
                     self.activate_tab(id);
                 }
-                PendingComEvent::AdBlocked { tab_id } => {
+                PendingComEvent::AdBlocked { tab_id, gen } => {
+                    let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    else {
+                        continue;
+                    };
                     self.total_blocked = self.total_blocked.saturating_add(1);
-                    let mut tab_blocked = 0u64;
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
-                        tab.blocked_count = tab.blocked_count.saturating_add(1);
-                        tab_blocked = tab.blocked_count;
-                    }
+                    tab.blocked_count = tab.blocked_count.saturating_add(1);
+                    let tab_blocked = tab.blocked_count;
                     // Coalesce high-frequency adblock counters via lightweight delta (throttled ~200ms).
                     self.state_dirty = true;
                     let now = Instant::now();
@@ -1722,9 +1835,17 @@ impl BrowserHost {
                         self.send_adblock_delta(tab_id, tab_blocked, self.total_blocked);
                     }
                 }
-                PendingComEvent::TabSuspended { tab_id, success } => {
+                PendingComEvent::TabSuspended {
+                    tab_id,
+                    gen,
+                    success,
+                } => {
                     let mut resumed_active = false;
-                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    if let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id && t.webview_gen == gen)
+                    {
                         tab.suspending = false;
                         if success {
                             if tab.id == self.active_tab_id {
@@ -2016,6 +2137,7 @@ impl BrowserHost {
                 "WebView2 uzantı profili bu çalışma zamanında kullanılamıyor",
                 "error",
             );
+            self.push_state();
             return;
         };
 
@@ -2040,11 +2162,11 @@ impl BrowserHost {
             },
         ));
 
-        unsafe {
-            if let Err(e) = profile7.AddBrowserExtension(&path_h, &handler) {
-                self.cws_installing = None;
-                self.send_toast(&format!("Uzantı eklenemedi: {e}"), "error");
-            }
+        let add_res = unsafe { profile7.AddBrowserExtension(&path_h, &handler) };
+        if let Err(e) = add_res {
+            self.cws_installing = None;
+            self.send_toast(&format!("Uzantı eklenemedi: {e}"), "error");
+            self.push_state();
         }
     }
 
@@ -2053,6 +2175,12 @@ impl BrowserHost {
             ShortcutAction::NewTab => {
                 let id = self.create_tab_entry("rust://newtab", false, false);
                 self.activate_tab(id);
+                window.set_focus();
+                unsafe {
+                    let _ = self
+                        .shell_controller
+                        .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                }
                 self.send_ui_action("focusOmnibox");
             }
             ShortcutAction::CloseActiveTab => {
@@ -2356,12 +2484,18 @@ impl BrowserHost {
                 self.push_state();
             }
             ChromeCommand::OpenDownload { path } => {
-                open_file_native(self.hwnd, &path);
+                if let Some(verified) = find_registered_download_path(&self.store.downloads, &path)
+                {
+                    open_file_native(self.hwnd, verified);
+                }
             }
             ChromeCommand::ShowDownloadInFolder { path } => {
-                let _ = Command::new("explorer")
-                    .arg(format!("/select,{path}"))
-                    .spawn();
+                if let Some(verified) = find_registered_download_path(&self.store.downloads, &path)
+                {
+                    let _ = Command::new("explorer")
+                        .raw_arg(format_explorer_select_arg(verified))
+                        .spawn();
+                }
             }
             ChromeCommand::ClearDownloads => {
                 self.store.clear_downloads();
@@ -3019,10 +3153,40 @@ fn create_shell_webview(
         }
     }
 
-    // IPC bridge from Chrome Shell JS -> Rust
+    // Lock down shell navigation: allow ONLY initial NavigateToString ("about:blank").
+    let nav_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            let mut uri_pwstr = PWSTR::null();
+            let uri = if unsafe { args.Uri(&mut uri_pwstr) }.is_ok() {
+                take_pwstr(uri_pwstr)
+            } else {
+                String::new()
+            };
+            if !is_allowed_shell_uri(&uri) {
+                unsafe {
+                    let _ = args.SetCancel(true);
+                }
+            }
+        }
+        Ok(())
+    }));
+    let mut nav_tok = 0i64;
+    unsafe {
+        let _ = webview.add_NavigationStarting(&nav_handler, &mut nav_tok);
+    }
+
+    // IPC bridge from Chrome Shell JS -> Rust (strictly confined to about:blank shell origin).
     let proxy_msg = proxy.clone();
     let msg_handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
         if let Some(args) = args {
+            let mut src_pwstr = PWSTR::null();
+            if unsafe { args.Source(&mut src_pwstr) }.is_err() {
+                return Ok(());
+            }
+            let src = take_pwstr(src_pwstr);
+            if !is_allowed_shell_uri(&src) {
+                return Ok(());
+            }
             let mut msg_pwstr = PWSTR::null();
             if unsafe { args.TryGetWebMessageAsString(&mut msg_pwstr) }.is_ok() {
                 let raw = take_pwstr(msg_pwstr);
@@ -3128,6 +3292,7 @@ fn map_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<ShortcutA
                 0x54 => return Some(ShortcutAction::ReopenClosedTab),     // Ctrl+Shift+T
                 0x42 => return Some(ShortcutAction::ToggleBookmarksBar),  // Ctrl+Shift+B
                 0x4E => return Some(ShortcutAction::OpenIncognito),       // Ctrl+Shift+N
+                v if v == VK_OEM_PLUS.0 as u32 => return Some(ShortcutAction::ZoomIn), // Ctrl+Shift+=
                 _ => {}
             }
         }
@@ -3193,6 +3358,28 @@ fn spawn_incognito_window() {
     if let Ok(exe) = std::env::current_exe() {
         let _ = Command::new(exe).arg("--incognito").spawn();
     }
+}
+
+fn is_allowed_shell_uri(uri: &str) -> bool {
+    uri.trim().eq_ignore_ascii_case("about:blank")
+}
+
+fn find_registered_download_path<'a>(
+    downloads: &'a [DownloadItem],
+    requested_path: &str,
+) -> Option<&'a str> {
+    let trimmed = requested_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    downloads
+        .iter()
+        .find(|d| !d.save_path.is_empty() && d.save_path == trimmed)
+        .map(|d| d.save_path.as_str())
+}
+
+fn format_explorer_select_arg(path: &str) -> String {
+    format!("/select,\"{}\"", path.replace('"', ""))
 }
 
 fn open_file_native(hwnd: HWND, path: &str) {
@@ -3428,7 +3615,51 @@ mod tests {
         assert!(matches!(map_shortcut(0x39, true, false, false), Some(ShortcutAction::SwitchTabIndex(8))));
         assert!(matches!(map_shortcut(VK_F12.0 as u32, false, false, false), Some(ShortcutAction::OpenDevTools)));
         assert!(matches!(map_shortcut(VK_LEFT.0 as u32, false, false, true), Some(ShortcutAction::GoBack)));
+        assert!(matches!(map_shortcut(VK_OEM_PLUS.0 as u32, true, false, false), Some(ShortcutAction::ZoomIn)));
+        assert!(matches!(map_shortcut(VK_OEM_PLUS.0 as u32, true, true, false), Some(ShortcutAction::ZoomIn)));
         assert!(map_shortcut(0x43, true, false, false).is_none()); // Ctrl+C not hijacked
+    }
+
+    #[test]
+    fn shell_uri_and_download_path_security_checks() {
+        assert!(is_allowed_shell_uri("about:blank"));
+        assert!(is_allowed_shell_uri("ABOUT:BLANK"));
+        assert!(!is_allowed_shell_uri("https://evil.example"));
+        assert!(!is_allowed_shell_uri("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_allowed_shell_uri("about:blank#payload"));
+        assert!(!is_allowed_shell_uri(""));
+
+        let downloads = vec![DownloadItem {
+            id: "dl-1".to_string(),
+            filename: "My Report (Final).pdf".to_string(),
+            url: "https://example.com/report.pdf".to_string(),
+            save_path: r"C:\Users\Test User\Downloads\My Report (Final).pdf".to_string(),
+            received_bytes: 100,
+            total_bytes: 100,
+            state: "completed".to_string(),
+            started_at: 1,
+        }];
+        assert_eq!(
+            find_registered_download_path(
+                &downloads,
+                r"C:\Users\Test User\Downloads\My Report (Final).pdf"
+            ),
+            Some(r"C:\Users\Test User\Downloads\My Report (Final).pdf")
+        );
+        assert_eq!(
+            find_registered_download_path(&downloads, r"C:\Windows\System32\calc.exe"),
+            None
+        );
+        assert_eq!(find_registered_download_path(&downloads, ""), None);
+
+        assert_eq!(
+            format_explorer_select_arg(r"C:\Users\Test User\Downloads\My Report (Final).pdf"),
+            r#"/select,"C:\Users\Test User\Downloads\My Report (Final).pdf""#
+        );
+        assert_eq!(
+            format_explorer_select_arg(r#"C:\Users\Test"User\file.txt"#),
+            r#"/select,"C:\Users\TestUser\file.txt""#
+        );
     }
 
     #[test]

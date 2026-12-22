@@ -183,8 +183,8 @@ pub const SUBRESOURCE_PATH_PATTERNS: &[&str] = &[
     "/adsense/",
     "/adservice/",
     "/pcs/activeview",
-    "doubleclick",
-    "googlesyndication",
+    "doubleclick.net",
+    "googlesyndication.com",
 ];
 
 /// Host + path-prefix pairs for portals whose root domain must remain reachable

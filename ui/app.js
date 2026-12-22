@@ -1135,12 +1135,14 @@
 
     const searchInp = document.getElementById('hist-search');
     searchInp?.addEventListener('input', (e) => {
+      const start = e.target.selectionStart ?? e.target.value.length;
+      const end = e.target.selectionEnd ?? start;
       historyQuery = e.target.value;
       renderHistoryPage();
       const refreshed = document.getElementById('hist-search');
       if (refreshed) {
         refreshed.focus();
-        refreshed.setSelectionRange(historyQuery.length, historyQuery.length);
+        refreshed.setSelectionRange(start, end);
       }
     });
     document.getElementById('hist-clear')?.addEventListener('click', () => post({ type: 'clearHistory' }));
@@ -1189,12 +1191,14 @@
 
     const searchInp = document.getElementById('bm-search');
     searchInp?.addEventListener('input', (e) => {
+      const start = e.target.selectionStart ?? e.target.value.length;
+      const end = e.target.selectionEnd ?? start;
       bookmarksQuery = e.target.value;
       renderBookmarksPage();
       const refreshed = document.getElementById('bm-search');
       if (refreshed) {
         refreshed.focus();
-        refreshed.setSelectionRange(bookmarksQuery.length, bookmarksQuery.length);
+        refreshed.setSelectionRange(start, end);
       }
     });
     el.internalPage.querySelectorAll('[data-open-url]').forEach((n) =>

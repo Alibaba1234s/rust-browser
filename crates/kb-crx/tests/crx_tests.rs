@@ -446,3 +446,89 @@ fn preserves_existing_dest_dir_on_failed_update_and_replaces_cleanly_on_success(
         .collect();
     assert_eq!(entries.len(), 1, "only dest_dir should remain: {entries:?}");
 }
+
+#[test]
+fn scan_skips_dot_prefixed_backup_and_staging_dirs() {
+    let tmp = TempDir::new("scan_skip_dotfiles");
+    let valid_id = "ffffffffffffffffffffffffffffffff";
+    let valid_dir = tmp.path().join(valid_id);
+    let backup_dir = tmp.path().join(".kb_crx_backup_1234_0");
+    let staging_dir = tmp.path().join(".kb_crx_staging_1234_1");
+
+    for (dir, name) in [
+        (&valid_dir, "Valid Ext"),
+        (&backup_dir, "Stale Backup"),
+        (&staging_dir, "In-Flight Staging"),
+    ] {
+        fs::create_dir_all(dir).expect("create dir");
+        fs::write(
+            dir.join("manifest.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+        )
+        .expect("write manifest");
+    }
+
+    let scanned = scan_installed_extensions(tmp.path());
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].id, valid_id);
+    assert_eq!(scanned[0].name, "Valid Ext");
+}
+
+#[test]
+fn rejects_windows_reserved_device_names_in_zip_entries() {
+    let tmp = TempDir::new("reserved_devices");
+    let ext_id = "abababababababababababababababab";
+    let dest_dir = tmp.path().join(ext_id);
+    let manifest = br#"{"name":"Safe","version":"1.0"}"#;
+
+    for bad_entry in [
+        "CON",
+        "con.txt",
+        "sub/PRN.js",
+        "AUX",
+        "nul.json",
+        "assets/COM1.png",
+        "COM9",
+        "lpt1.css",
+        "nested/LPT9.html",
+    ] {
+        let zip_bytes = build_zip(&[("manifest.json", manifest), (bad_entry, b"x")]);
+        let crx = build_crx3(b"hdr", &zip_bytes);
+        let res = extract_crx_bytes(&crx, &dest_dir, ext_id);
+        assert!(
+            res.is_err(),
+            "expected Windows reserved device name {bad_entry:?} to be rejected"
+        );
+        assert!(
+            !dest_dir.exists(),
+            "dest_dir must not be created for reserved device name {bad_entry:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_non_object_manifest_json() {
+    let tmp = TempDir::new("non_object_manifest");
+    let ext_id = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    for raw_json in ["[]", "\"just a string\"", "42", "true", "null"] {
+        let dir = tmp.path().join("ext_bad_json");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create dir");
+        fs::write(dir.join("manifest.json"), raw_json).expect("write non-object manifest");
+
+        assert!(
+            read_extension_manifest(&dir, ext_id).is_err(),
+            "expected non-object manifest {raw_json} to fail"
+        );
+
+        let crx_dest = tmp.path().join("crx_dest");
+        let zip_bytes = build_zip(&[("manifest.json", raw_json.as_bytes())]);
+        let crx = build_crx3(b"hdr", &zip_bytes);
+        assert!(
+            extract_crx_bytes(&crx, &crx_dest, ext_id).is_err(),
+            "expected CRX with non-object manifest {raw_json} to fail"
+        );
+        assert!(!crx_dest.exists());
+    }
+}

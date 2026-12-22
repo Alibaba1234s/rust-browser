@@ -120,6 +120,14 @@ fn normalize_host_strips_scheme_port_path_and_www() {
         normalize_host("sub.domain.co.uk:8080"),
         Some("sub.domain.co.uk".to_string())
     );
+    assert_eq!(
+        normalize_host("wss://www.socket.example.com/feed"),
+        Some("socket.example.com".to_string())
+    );
+    assert_eq!(normalize_host("rust://settings"), None);
+    assert_eq!(normalize_host("rust://newtab"), None);
+    assert_eq!(normalize_host("file:///C:/index.html"), None);
+    assert_eq!(normalize_host("ftp://example.com/file"), None);
     assert_eq!(normalize_host("   "), None);
     assert_eq!(normalize_host("www."), None);
 }
@@ -184,6 +192,35 @@ fn cosmetic_script_guards_early_dom_and_restores_mute_state() {
     assert!(engine.should_block(
         "https://www.google-analytics.com/g/collect",
         "https://sub.allowed.example.com/page",
+        false,
+    ));
+}
+
+#[test]
+fn narrowed_path_patterns_avoid_benign_false_positives() {
+    let engine = AdblockEngine::new(true, &[], &[]);
+
+    // Benign first-party paths merely mentioning the word must NOT be blocked.
+    assert!(!engine.should_block(
+        "https://example.com/docs/doubleclick-event-handler.js",
+        "https://example.com/docs",
+        false,
+    ));
+    assert!(!engine.should_block(
+        "https://example.com/articles/googlesyndication-overview.json",
+        "https://example.com/articles",
+        false,
+    ));
+
+    // Embedded ad-network domain in proxy/query paths still gets blocked.
+    assert!(engine.should_block(
+        "https://example.com/proxy?target=https://ads.doubleclick.net/pixel",
+        "https://example.com/",
+        false,
+    ));
+    assert!(engine.should_block(
+        "https://example.com/proxy?target=https://pagead2.googlesyndication.com/ad.js",
+        "https://example.com/",
         false,
     ));
 }

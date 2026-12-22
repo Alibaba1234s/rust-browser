@@ -57,6 +57,7 @@ fn main() {
     };
 
     let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+    browser::apply_window_icon(hwnd);
 
     let mut host = match BrowserHost::new(&window, hwnd, proxy.clone(), incognito, initial_urls) {
         Ok(h) => h,

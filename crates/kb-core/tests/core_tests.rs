@@ -283,3 +283,50 @@ fn tab_sleep_policy_skips_active_pinned_audible_and_internal_tabs() {
     let disabled = select_tabs_to_sleep(&tabs, 1, 1000, 0);
     assert!(disabled.is_empty());
 }
+
+#[test]
+fn bookmarks_crud_folders_reorder_and_chrome_json_import_work() {
+    let temp = TempDirGuard::new("bm-crud");
+    let mut store = BrowserStore::load_or_default(&temp.path);
+
+    let b1 = store.add_bookmark("https://google.com", "Google", "");
+    let b2 = store.add_bookmark("https://github.com", "GitHub", "");
+    let b3 = store.add_bookmark("https://youtube.com", "YouTube", "Medya");
+    assert_eq!(store.bookmarks.len(), 3);
+    assert_eq!(store.bookmark_folders(), vec!["Medya".to_string()]);
+
+    assert!(store.update_bookmark(&b2.id, "GitHub Dev", "https://github.com/explore", ""));
+    assert_eq!(store.bookmarks[1].title, "GitHub Dev");
+    assert!(store.move_bookmark(&b2.id, -1));
+    assert_eq!(store.bookmarks[0].id, b2.id);
+    assert_eq!(store.bookmarks[1].id, b1.id);
+
+    assert_eq!(store.rename_bookmark_folder("Medya", "Video"), 1);
+    assert_eq!(store.bookmarks[2].folder, "Video");
+    let html = store.export_bookmarks_html();
+    assert!(html.contains("GitHub Dev"));
+    assert!(html.contains("Video"));
+
+    assert!(store.delete_bookmark(&b3.id));
+    assert_eq!(store.bookmarks.len(), 2);
+
+    // Chrome Bookmarks JSON parsing with nested folders
+    let chrome_json = r#"{
+      "roots": {
+        "bookmark_bar": {
+          "type": "folder",
+          "children": [
+            { "type": "url", "name": "Rust Lang", "url": "https://www.rust-lang.org", "date_added": "13350000000000000" },
+            { "type": "folder", "name": "Araçlar", "children": [
+              { "type": "url", "name": "Crates", "url": "https://crates.io", "date_added": "13350000000000000" }
+            ]}
+          ]
+        }
+      }
+    }"#;
+    let imported = kb_core::parse_chrome_bookmarks_json(chrome_json).unwrap();
+    assert_eq!(imported.len(), 2);
+    assert_eq!(imported[0].folder, "");
+    assert_eq!(imported[1].folder, "Araçlar");
+    assert!(imported[0].created_at > 1_600_000_000);
+}

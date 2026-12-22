@@ -23,9 +23,14 @@
       theme: 'dark',
       tabLayout: 'horizontal',
       showBookmarksBar: true,
+      bookmarksBarMode: 'always',
+      bookmarksShowIcons: true,
+      bookmarksCompact: false,
+      bookmarksOpenInNewTab: false,
       restoreSession: true,
     },
     bookmarks: [],
+    bookmarkFolders: [],
     history: [],
     downloads: [],
     extensions: [],
@@ -40,16 +45,22 @@
   };
 
   // Transient UI state
-  let activePanel = null; // 'shield' | 'downloads' | 'extensions' | 'menu' | null
+  let activePanel = null; // 'shield' | 'memory' | 'downloads' | 'extensions' | 'menu' | 'bookmarkForm' | 'bookmarkFolder' | null
+  let bookmarkFormState = { mode: 'add', id: '', title: '', url: '', folder: '' };
+  let activeFolderName = '';
   let omniboxOpen = false;
   let omniboxSuggestions = [];
   let omniboxSelectedIdx = -1;
-  let contextTabId = null;
+  let contextMenuOpen = false;
   let dismissedCwsId = null;
   let findOpen = false;
   let toastTimer = null;
   let historyQuery = '';
   let bookmarksQuery = '';
+  let bookmarksSelectedFolder = '__all__'; // '__all__' | '' | folderName
+  let settingsSection = 'appearance'; // 'appearance' | 'bookmarks' | 'privacy' | 'memory' | 'search' | 'extensions'
+  let confirmClearBookmarks = false;
+  let renamingFolderKey = null; // folder name currently being renamed inline
   let lastInternalKey = '';
   let omniboxEditing = false;
 
@@ -115,6 +126,45 @@
     btnSidePanelClose: document.getElementById('btn-side-panel-close'),
   };
 
+  function brandLogoSvg(size, uid) {
+    return `
+      <svg width="${size}" height="${size}" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+        <defs>
+          <clipPath id="rb-clip-${uid}"><circle cx="32" cy="32" r="30"/></clipPath>
+          <linearGradient id="rb-orange-${uid}" x1="22" y1="4" x2="58" y2="44" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#FF600C"/>
+            <stop offset="100%" stop-color="#FF9E10"/>
+          </linearGradient>
+          <linearGradient id="rb-yellow-${uid}" x1="56" y1="38" x2="10" y2="56" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#FFD624"/>
+            <stop offset="100%" stop-color="#FFB800"/>
+          </linearGradient>
+          <linearGradient id="rb-dark-${uid}" x1="4" y1="14" x2="30" y2="50" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#22222B"/>
+            <stop offset="100%" stop-color="#111116"/>
+          </linearGradient>
+          <linearGradient id="rb-letter-${uid}" x1="32" y1="20" x2="32" y2="44" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#FFD624"/>
+            <stop offset="55%" stop-color="#FF9E10"/>
+            <stop offset="100%" stop-color="#FF600C"/>
+          </linearGradient>
+        </defs>
+        <g clip-path="url(#rb-clip-${uid})">
+          <path d="M32 32 L23.5 0 A32 32 0 0 1 62 46 Z" fill="url(#rb-orange-${uid})"/>
+          <path d="M32 32 L62 46 A32 32 0 0 1 5 51 Z" fill="url(#rb-yellow-${uid})"/>
+          <path d="M32 32 L5 51 A32 32 0 0 1 23.5 0 Z" fill="url(#rb-dark-${uid})"/>
+          <path d="M32 32 L23.5 0 M32 32 L62 46 M32 32 L5 51" stroke="#0B0B0F" stroke-opacity="0.45" stroke-width="1.4"/>
+        </g>
+        <circle cx="32" cy="32" r="18.8" fill="#121218" stroke="#09090D" stroke-width="1.4"/>
+        <circle cx="32" cy="32" r="16.2" fill="none" stroke="url(#rb-letter-${uid})" stroke-width="1.5" stroke-opacity="0.82"/>
+        <path d="M25.4 42.5V21.5h8.2c4.4 0 7.1 2.4 7.1 6.2 0 2.7-1.4 4.8-3.8 5.6l4.4 9.2h-4.7l-3.9-8.3h-3.1v8.3h-4.2zm4.2-11.8h3.7c2.1 0 3.3-1.1 3.3-2.9s-1.2-2.8-3.3-2.8h-3.7v5.7z" fill="url(#rb-letter-${uid})"/>
+      </svg>`;
+  }
+
+  function folderIconSvg(size = 13) {
+    return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>`;
+  }
+
   function activeTab() {
     return state.tabs.find((t) => t.id === state.activeTabId) || state.tabs[0] || null;
   }
@@ -138,7 +188,6 @@
   }
 
   function faviconUrlFor(tabOrUrl, explicitFavicon) {
-    // Never leak visited incognito hosts to external favicon endpoints or the persistent shell cache.
     if (state.incognito) return '';
     if (explicitFavicon) return explicitFavicon;
     const host = hostFromUrl(tabOrUrl);
@@ -177,9 +226,67 @@
     }
   }
 
+  function themeLabel(theme) {
+    switch (theme) {
+      case 'purple': return 'Mor';
+      case 'light': return 'Açık';
+      default: return 'Siyah';
+    }
+  }
+
+  function effectiveBookmarksBarMode() {
+    if (state.settings.bookmarksBarMode) return state.settings.bookmarksBarMode;
+    return state.settings.showBookmarksBar ? 'always' : 'hidden';
+  }
+
+  function patchSettings(patch) {
+    const next = { ...state.settings, ...patch };
+    if (Object.prototype.hasOwnProperty.call(patch, 'bookmarksBarMode')) {
+      next.showBookmarksBar = patch.bookmarksBarMode !== 'hidden';
+    } else if (Object.prototype.hasOwnProperty.call(patch, 'showBookmarksBar')) {
+      next.bookmarksBarMode = patch.showBookmarksBar ? 'always' : 'hidden';
+    }
+    post({ type: 'updateSettings', settings: next });
+  }
+
+  function openBookmark(bm, forceNewTab = false) {
+    if (forceNewTab || state.settings.bookmarksOpenInNewTab) {
+      post({ type: 'newTab', url: bm.url, activate: true });
+    } else {
+      post({ type: 'navigate', input: bm.url });
+    }
+  }
+
+  function copyTextToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard
+        .writeText(text)
+        .then(() => showToast('URL panoya kopyalandı', 'success'))
+        .catch(() => fallbackCopy(text));
+    } else {
+      fallbackCopy(text);
+    }
+  }
+
+  function fallbackCopy(text) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      showToast('URL panoya kopyalandı', 'success');
+    } catch (_) {
+      showToast('URL kopyalanamadı', 'error');
+    }
+  }
+
   function syncLayoutRect() {
     const rect = el.viewport.getBoundingClientRect();
-    const overlayOpen = omniboxOpen || contextTabId !== null;
+    const overlayOpen = omniboxOpen || contextMenuOpen;
     post({
       type: 'layoutRect',
       x: rect.left,
@@ -204,11 +311,11 @@
     toastTimer = setTimeout(() => {
       el.toastStrip.classList.add('hidden');
       syncLayoutRect();
-    }, 3400);
+    }, 3600);
   }
 
-  function setSidePanel(mode) {
-    if (activePanel === mode) {
+  function setSidePanel(mode, forceOpen = false) {
+    if (!forceOpen && activePanel === mode) {
       activePanel = null;
     } else {
       activePanel = mode;
@@ -221,10 +328,50 @@
       el.sidePanel.classList.add('hidden');
     }
     el.btnShield.classList.toggle('active', activePanel === 'shield');
+    el.btnRamPill.classList.toggle('active', activePanel === 'memory');
     el.btnDownloads.classList.toggle('active', activePanel === 'downloads');
     el.btnExtensions.classList.toggle('active', activePanel === 'extensions');
     el.btnMenu.classList.toggle('active', activePanel === 'menu');
+    renderBookmarksBar();
     requestAnimationFrame(syncLayoutRect);
+  }
+
+  function openBookmarkForm(mode, bmOrDefaults = {}) {
+    bookmarkFormState = {
+      mode,
+      id: bmOrDefaults.id || '',
+      title: bmOrDefaults.title || '',
+      url: bmOrDefaults.url || '',
+      folder: bmOrDefaults.folder || '',
+    };
+    setSidePanel('bookmarkForm', true);
+    requestAnimationFrame(() => {
+      const inp = document.getElementById('bm-form-title');
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    });
+  }
+
+  function openBookmarkFolderPanel(folderName) {
+    if (activePanel === 'bookmarkFolder' && activeFolderName === folderName) {
+      setSidePanel(null);
+      return;
+    }
+    activeFolderName = folderName;
+    setSidePanel('bookmarkFolder', true);
+  }
+
+  function openSettingsSection(section) {
+    settingsSection = section;
+    setSidePanel(null);
+    const tab = activeTab();
+    if (tab && tab.url.trim().toLowerCase() === 'rust://settings') {
+      renderInternalPage(true);
+    } else {
+      post({ type: 'newTab', url: 'rust://settings' });
+    }
   }
 
   function closeOverlays() {
@@ -235,12 +382,91 @@
       el.omniboxOverlay.classList.add('hidden');
       changed = true;
     }
-    if (contextTabId !== null) {
-      contextTabId = null;
+    if (contextMenuOpen) {
+      contextMenuOpen = false;
       el.contextOverlay.classList.add('hidden');
       changed = true;
     }
     if (changed) syncLayoutRect();
+  }
+
+  function openContextMenu(clientX, clientY, items) {
+    contextMenuOpen = true;
+    omniboxOpen = false;
+    el.omniboxOverlay.classList.add('hidden');
+
+    el.tabContextMenu.innerHTML = items
+      .map((item, idx) => {
+        if (item.sep) return `<div class="ctx-sep"></div>`;
+        return `<button class="ctx-item ${item.danger ? 'danger' : ''}" data-ctx-idx="${idx}">${escapeHtml(item.label)}</button>`;
+      })
+      .join('');
+
+    el.tabContextMenu.querySelectorAll('[data-ctx-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const item = items[Number(btn.dataset.ctxIdx)];
+        closeOverlays();
+        if (item && typeof item.action === 'function') {
+          item.action();
+        }
+      });
+    });
+
+    const vRect = el.viewport.getBoundingClientRect();
+    const estH = Math.min(340, items.length * 33 + 16);
+    const estW = 236;
+    const x = Math.max(8, Math.min(clientX - vRect.left, Math.max(8, vRect.width - estW)));
+    const y = Math.max(8, Math.min(clientY - vRect.top, Math.max(8, vRect.height - estH)));
+    el.tabContextMenu.style.left = `${x}px`;
+    el.tabContextMenu.style.top = `${y}px`;
+
+    el.contextOverlay.classList.remove('hidden');
+    syncLayoutRect();
+  }
+
+  function openTabContextMenu(tab, clientX, clientY) {
+    openContextMenu(clientX, clientY, [
+      { label: tab.pinned ? 'Sabitlemeyi Kaldır' : 'Sekmeyi Sabitle', action: () => post({ type: 'pinTab', id: tab.id }) },
+      { label: tab.muted ? 'Sesi Aç' : 'Sesi Kapat', action: () => post({ type: 'muteTab', id: tab.id }) },
+      { label: 'Sekmeyi Çoğalt', action: () => post({ type: 'duplicateTab', id: tab.id }) },
+      { sep: true },
+      { label: 'Kapatılan Sekmeyi Geri Aç', action: () => post({ type: 'reopenClosedTab' }) },
+      { label: 'Sekmeyi Kapat', danger: true, action: () => post({ type: 'closeTab', id: tab.id }) },
+    ]);
+  }
+
+  function openBookmarkContextMenu(bm, clientX, clientY, orientation = 'horizontal') {
+    const moveBackLabel = orientation === 'horizontal' ? 'Sola taşı' : 'Yukarı taşı';
+    const moveFwdLabel = orientation === 'horizontal' ? 'Sağa taşı' : 'Aşağı taşı';
+    openContextMenu(clientX, clientY, [
+      { label: 'Yeni sekmede aç', action: () => post({ type: 'newTab', url: bm.url, activate: true }) },
+      { label: 'Gizli pencerede aç', action: () => post({ type: 'openUrlInIncognito', url: bm.url }) },
+      { label: 'Düzenle…', action: () => openBookmarkForm('edit', bm) },
+      { label: "URL'yi kopyala", action: () => copyTextToClipboard(bm.url) },
+      { sep: true },
+      { label: moveBackLabel, action: () => post({ type: 'moveBookmark', id: bm.id, delta: -1 }) },
+      { label: moveFwdLabel, action: () => post({ type: 'moveBookmark', id: bm.id, delta: 1 }) },
+      { sep: true },
+      { label: 'Sil', danger: true, action: () => post({ type: 'deleteBookmark', id: bm.id }) },
+    ]);
+  }
+
+  function openBookmarksBarEmptyMenu(clientX, clientY) {
+    const tab = activeTab();
+    const items = [];
+    if (tab && !tab.isInternal) {
+      items.push({
+        label: 'Bu sayfayı yer imlerine ekle',
+        action: () => post({ type: 'addBookmark', url: tab.url, title: tab.title || tab.url, folder: '' }),
+      });
+    }
+    items.push(
+      { label: 'Yeni yer imi ekle…', action: () => openBookmarkForm('add', { folder: '' }) },
+      { label: 'Yer imi yöneticisi', action: () => post({ type: 'newTab', url: 'rust://bookmarks' }) },
+      { sep: true },
+      { label: 'Yer imleri çubuğunu gizle', action: () => patchSettings({ bookmarksBarMode: 'hidden' }) }
+    );
+    openContextMenu(clientX, clientY, items);
   }
 
   function toggleFindBar(open) {
@@ -270,9 +496,9 @@
       node.appendChild(spin);
     } else {
       const fav = document.createElement('span');
-      fav.className = 'tab-favicon';
+      fav.className = tab.isInternal ? 'tab-favicon internal-fav' : 'tab-favicon';
       if (tab.isInternal) {
-        fav.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>`;
+        fav.innerHTML = brandLogoSvg(15, `tab-${tab.id}`);
       } else {
         const src = faviconUrlFor(tab.url, tab.favicon);
         if (src) {
@@ -361,40 +587,77 @@
     }
   }
 
-  function openTabContextMenu(tab, clientX, clientY) {
-    contextTabId = tab.id;
-    omniboxOpen = false;
-    el.omniboxOverlay.classList.add('hidden');
+  function renderBookmarksBar() {
+    const tab = activeTab();
+    const mode = effectiveBookmarksBarMode();
+    const isNewTab = Boolean(tab && tab.url.trim().toLowerCase() === 'rust://newtab');
+    const showBm = mode === 'always' || (mode === 'newTabOnly' && isNewTab);
 
-    const vRect = el.viewport.getBoundingClientRect();
-    const x = Math.max(8, Math.min(clientX - vRect.left, vRect.width - 224));
-    const y = Math.max(8, Math.min(clientY - vRect.top, vRect.height - 220));
-    el.tabContextMenu.style.left = `${x}px`;
-    el.tabContextMenu.style.top = `${y}px`;
+    el.bookmarksBar.classList.toggle('hidden', !showBm);
+    el.bookmarksBar.classList.toggle('compact', Boolean(state.settings.bookmarksCompact));
+    if (!showBm) return;
 
-    el.tabContextMenu.innerHTML = `
-      <button class="ctx-item" data-act="pin">${tab.pinned ? 'Sabitlemeyi Kaldır' : 'Sekmeyi Sabitle'}</button>
-      <button class="ctx-item" data-act="mute">${tab.muted ? 'Sesi Aç' : 'Sesi Kapat'}</button>
-      <button class="ctx-item" data-act="dup">Sekmeyi Çoğalt</button>
-      <div class="ctx-sep"></div>
-      <button class="ctx-item" data-act="reopen">Kapatılan Sekmeyi Geri Aç</button>
-      <button class="ctx-item danger" data-act="close">Sekmeyi Kapat</button>
-    `;
+    el.bookmarksItems.innerHTML = '';
+    const showIcons = state.settings.bookmarksShowIcons !== false;
+    const rootBookmarks = state.bookmarks.filter((b) => !(b.folder || '').trim());
+    const folders = state.bookmarkFolders || [];
 
-    el.tabContextMenu.querySelectorAll('.ctx-item').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const act = btn.dataset.act;
-        closeOverlays();
-        if (act === 'pin') post({ type: 'pinTab', id: tab.id });
-        if (act === 'mute') post({ type: 'muteTab', id: tab.id });
-        if (act === 'dup') post({ type: 'duplicateTab', id: tab.id });
-        if (act === 'reopen') post({ type: 'reopenClosedTab' });
-        if (act === 'close') post({ type: 'closeTab', id: tab.id });
+    for (const bm of rootBookmarks) {
+      const btn = document.createElement('button');
+      btn.className = 'bm-chip';
+      btn.title = `${bm.title}\n${bm.url}`;
+      const fav = showIcons ? faviconUrlFor(bm.url, '') : '';
+      btn.innerHTML = `${fav ? `<img src="${escapeHtml(fav)}" alt="">` : ''}<span>${escapeHtml(bm.title)}</span>`;
+      btn.addEventListener('click', () => openBookmark(bm));
+      btn.addEventListener('auxclick', (e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          post({ type: 'newTab', url: bm.url, activate: false });
+        }
       });
-    });
+      btn.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openBookmarkContextMenu(bm, e.clientX, e.clientY, 'horizontal');
+      });
+      el.bookmarksItems.appendChild(btn);
+    }
 
-    el.contextOverlay.classList.remove('hidden');
-    syncLayoutRect();
+    for (const folder of folders) {
+      const count = state.bookmarks.filter((b) => (b.folder || '').trim() === folder).length;
+      if (count === 0) continue;
+      const fbtn = document.createElement('button');
+      fbtn.className = 'bm-chip folder';
+      if (activePanel === 'bookmarkFolder' && activeFolderName === folder) {
+        fbtn.classList.add('active');
+      }
+      fbtn.title = `${folder} (${count} yer imi)`;
+      fbtn.innerHTML = `${folderIconSvg(13)}<span>${escapeHtml(folder)}</span><span class="bm-folder-count">${count}</span>`;
+      fbtn.addEventListener('click', () => openBookmarkFolderPanel(folder));
+      fbtn.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openContextMenu(e.clientX, e.clientY, [
+          { label: 'Yan panelde aç', action: () => openBookmarkFolderPanel(folder) },
+          {
+            label: 'Yer imi yöneticisinde aç',
+            action: () => {
+              bookmarksSelectedFolder = folder;
+              post({ type: 'newTab', url: 'rust://bookmarks' });
+            },
+          },
+          { label: 'Bu klasöre yeni yer imi ekle…', action: () => openBookmarkForm('add', { folder }) },
+        ]);
+      });
+      el.bookmarksItems.appendChild(fbtn);
+    }
+
+    if (rootBookmarks.length === 0 && folders.length === 0) {
+      const hint = document.createElement('span');
+      hint.style.cssText = 'color: var(--text-muted); font-size: 11.5px; padding: 0 4px;';
+      hint.textContent = 'Yer imi eklemek için yıldıza (Ctrl+D) tıklayın veya sağ tıklayın';
+      el.bookmarksItems.appendChild(hint);
+    }
   }
 
   function renderToolbar() {
@@ -444,33 +707,12 @@
     const hasActiveDl = state.downloads.some((d) => d.state === 'in_progress');
     el.downloadsDot.classList.toggle('hidden', !hasActiveDl);
 
-    // RAM pill
-    el.ramText.textContent =
-      state.sleepingCount > 0
-        ? `${state.ramMb} MB · ${state.sleepingCount} uyuyor`
-        : `${state.ramMb} MB`;
+    // Compact BT Memory Saver pill (ONLY "BT" inside pill; full live metrics in tooltip & side panel)
+    el.ramText.textContent = 'BT';
+    el.btnRamPill.title = `Bellek Tasarrufu — ${state.ramMb} MB · ${state.sleepingCount} uyuyan sekme`;
 
     // Bookmarks bar
-    const showBm = state.settings.showBookmarksBar;
-    el.bookmarksBar.classList.toggle('hidden', !showBm);
-    if (showBm) {
-      el.bookmarksItems.innerHTML = '';
-      for (const bm of state.bookmarks.slice(0, 12)) {
-        const btn = document.createElement('button');
-        btn.className = 'bm-chip';
-        btn.title = `${bm.title}\n${bm.url}`;
-        const fav = faviconUrlFor(bm.url, '');
-        btn.innerHTML = `${fav ? `<img src="${escapeHtml(fav)}" alt="">` : ''}<span>${escapeHtml(bm.title)}</span>`;
-        btn.addEventListener('click', () => post({ type: 'navigate', input: bm.url }));
-        el.bookmarksItems.appendChild(btn);
-      }
-      if (state.bookmarks.length === 0) {
-        const hint = document.createElement('span');
-        hint.style.cssText = 'color: var(--text-muted); font-size: 11.5px;';
-        hint.textContent = 'Yer imi eklemek için adres çubuğundaki yıldıza (Ctrl+D) tıklayın';
-        el.bookmarksItems.appendChild(hint);
-      }
-    }
+    renderBookmarksBar();
 
     // Chrome Web Store banner
     const showCws = Boolean(state.cwsExtId && state.cwsExtId !== dismissedCwsId);
@@ -531,7 +773,7 @@
     }
 
     omniboxOpen = true;
-    contextTabId = null;
+    contextMenuOpen = false;
     el.contextOverlay.classList.add('hidden');
     el.omniboxDropdown.innerHTML = omniboxSuggestions
       .map(
@@ -568,8 +810,84 @@
     if (!activePanel) return;
     const tab = activeTab();
 
+    if (activePanel === 'memory') {
+      el.sidePanelTitle.textContent = 'Bellek Tasarrufu (BT)';
+      const s = state.settings;
+      const tabRows = state.tabs
+        .map((t) => {
+          const status =
+            t.id === state.activeTabId
+              ? 'Aktif'
+              : t.sleeping
+                ? 'Uyuyor'
+                : t.pinned
+                  ? 'Sabitli'
+                  : t.audible
+                    ? 'Sesli'
+                    : 'Açık';
+          const badgeClass = t.sleeping ? 'badge ok' : t.id === state.activeTabId ? 'badge accent' : 'badge';
+          return `
+            <div class="list-row" style="padding:8px 10px">
+              <div class="list-row-main" data-sp-tab="${t.id}">
+                <div class="list-row-title">${escapeHtml(t.title || t.url)}</div>
+                <div class="list-row-sub">${escapeHtml(t.url)}</div>
+              </div>
+              <span class="${badgeClass}">${status}</span>
+            </div>`;
+        })
+        .join('');
+
+      el.sidePanelBody.innerHTML = `
+        <div class="stats-strip" style="grid-template-columns:1fr 1fr">
+          <div class="stat-card">
+            <span class="stat-value accent">${state.ramMb} MB</span>
+            <span class="stat-label">Canlı Bellek</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-value">${state.sleepingCount}</span>
+            <span class="stat-label">Uyuyan Sekme</span>
+          </div>
+        </div>
+        <div class="card" style="margin-bottom:0">
+          <div class="setting-row" style="border-top:none;padding-top:0">
+            <div class="setting-info">
+              <span class="setting-name">Otomatik Uyutma</span>
+              <span class="setting-desc">Etkin olmayan sekmeleri dondurur</span>
+            </div>
+            <select class="select-input" id="sp-sleep-timeout">
+              <option value="60" ${s.sleepTimeoutSecs === 60 ? 'selected' : ''}>1 dk</option>
+              <option value="300" ${s.sleepTimeoutSecs === 300 ? 'selected' : ''}>5 dk</option>
+              <option value="900" ${s.sleepTimeoutSecs === 900 ? 'selected' : ''}>15 dk</option>
+              <option value="1800" ${s.sleepTimeoutSecs === 1800 ? 'selected' : ''}>30 dk</option>
+              <option value="0" ${s.sleepTimeoutSecs === 0 ? 'selected' : ''}>Kapalı</option>
+            </select>
+          </div>
+          <button class="btn-primary" id="sp-sleep-now" style="width:100%;margin-top:8px">Arka Plan Sekmelerini Uyut</button>
+        </div>
+        <div class="card" style="margin-bottom:0;padding:12px">
+          <div class="card-title" style="margin-bottom:6px"><span>Sekme Durumları</span><span class="badge">${state.tabs.length}</span></div>
+          ${tabRows}
+        </div>
+        <button class="btn-secondary" id="sp-open-memory-settings" style="width:100%">Bellek Ayarlarını Aç</button>
+      `;
+
+      document.getElementById('sp-sleep-timeout')?.addEventListener('change', (e) => {
+        patchSettings({ sleepTimeoutSecs: Number(e.target.value) });
+      });
+      document.getElementById('sp-sleep-now')?.addEventListener('click', () => {
+        post({ type: 'sleepBackgroundTabs' });
+      });
+      document.getElementById('sp-open-memory-settings')?.addEventListener('click', () => {
+        openSettingsSection('memory');
+      });
+      el.sidePanelBody.querySelectorAll('[data-sp-tab]').forEach((node) => {
+        node.addEventListener('click', () => post({ type: 'switchTab', id: Number(node.dataset.spTab) }));
+      });
+      return;
+    }
+
     if (activePanel === 'shield') {
-      el.sidePanelTitle.textContent = 'Kalkan ve Bellek Tasarrufu';
+      el.sidePanelTitle.textContent = 'Kalkan ve Gizlilik';
       const host = state.activeSiteHost;
       const whitelisted = state.activeSiteWhitelisted;
       el.sidePanelBody.innerHTML = `
@@ -606,13 +924,6 @@
             <span class="stat-label">Oturum toplamı</span>
           </div>
         </div>
-        <div class="card" style="margin-bottom:0">
-          <div class="card-title"><span>Bellek Tasarrufu</span><span class="badge ok">${state.ramMb} MB</span></div>
-          <p class="setting-desc" style="margin-bottom:10px">Uyuyan sekmeler: <strong>${state.sleepingCount}</strong> · Otomatik uyutma: <strong>${
-            state.settings.sleepTimeoutSecs === 0 ? 'Kapalı' : `${Math.round(state.settings.sleepTimeoutSecs / 60)} dk`
-          }</strong></p>
-          <button class="btn-primary" id="sp-sleep-now" style="width:100%">Arka Plan Sekmelerini Uyut</button>
-        </div>
         <button class="btn-secondary" id="sp-open-adblock-settings" style="width:100%">Engelleme Ayarlarını Aç</button>
       `;
 
@@ -622,12 +933,136 @@
       document.getElementById('sp-toggle-site')?.addEventListener('click', () => {
         post({ type: 'toggleSiteWhitelist', host });
       });
-      document.getElementById('sp-sleep-now')?.addEventListener('click', () => {
-        post({ type: 'sleepBackgroundTabs' });
-      });
       document.getElementById('sp-open-adblock-settings')?.addEventListener('click', () => {
+        openSettingsSection('privacy');
+      });
+      return;
+    }
+
+    if (activePanel === 'bookmarkForm') {
+      const isEdit = bookmarkFormState.mode === 'edit';
+      el.sidePanelTitle.textContent = isEdit ? 'Yer İmini Düzenle' : 'Yeni Yer İmi Ekle';
+      const folderOptions = (state.bookmarkFolders || [])
+        .map((f) => `<option value="${escapeHtml(f)}"></option>`)
+        .join('');
+
+      el.sidePanelBody.innerHTML = `
+        <form id="bm-edit-form" class="card" style="margin-bottom:0">
+          <div class="bm-form-group">
+            <label class="bm-form-label" for="bm-form-title">İsim</label>
+            <input class="text-input" id="bm-form-title" value="${escapeHtml(bookmarkFormState.title)}" placeholder="Örn: GitHub" required />
+          </div>
+          <div class="bm-form-group">
+            <label class="bm-form-label" for="bm-form-url">URL</label>
+            <input class="text-input" id="bm-form-url" value="${escapeHtml(bookmarkFormState.url)}" placeholder="https://ornek.com" required />
+          </div>
+          <div class="bm-form-group">
+            <label class="bm-form-label" for="bm-form-folder">Klasör</label>
+            <input class="text-input" id="bm-form-folder" list="bm-folder-datalist" value="${escapeHtml(bookmarkFormState.folder)}" placeholder="Boş bırak = Yer İmleri Çubuğu" />
+            <datalist id="bm-folder-datalist">${folderOptions}</datalist>
+          </div>
+          <div class="action-grid" style="margin-top:14px">
+            <button type="submit" class="btn-primary" style="flex:1">Kaydet</button>
+            <button type="button" class="btn-secondary" id="bm-form-cancel">İptal</button>
+          </div>
+          ${
+            isEdit
+              ? `<button type="button" class="btn-danger" id="bm-form-delete" style="width:100%;margin-top:8px">Yer İmini Sil</button>`
+              : ''
+          }
+        </form>
+      `;
+
+      document.getElementById('bm-edit-form')?.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const title = document.getElementById('bm-form-title').value.trim();
+        const url = document.getElementById('bm-form-url').value.trim();
+        const folder = document.getElementById('bm-form-folder').value.trim();
+        if (!url) return;
+        if (isEdit) {
+          post({ type: 'updateBookmark', id: bookmarkFormState.id, title, url, folder });
+        } else {
+          post({ type: 'addBookmark', title, url, folder });
+        }
         setSidePanel(null);
-        post({ type: 'newTab', url: 'rust://settings' });
+      });
+      document.getElementById('bm-form-cancel')?.addEventListener('click', () => setSidePanel(null));
+      document.getElementById('bm-form-delete')?.addEventListener('click', () => {
+        if (bookmarkFormState.id) {
+          post({ type: 'deleteBookmark', id: bookmarkFormState.id });
+        }
+        setSidePanel(null);
+      });
+      return;
+    }
+
+    if (activePanel === 'bookmarkFolder') {
+      el.sidePanelTitle.textContent = activeFolderName || 'Klasör';
+      const items = state.bookmarks.filter((b) => (b.folder || '').trim() === activeFolderName);
+      const showIcons = state.settings.bookmarksShowIcons !== false;
+
+      el.sidePanelBody.innerHTML = `
+        <div class="action-grid">
+          <button class="btn-primary small" id="sp-folder-add" style="flex:1">+ Yer İmi Ekle</button>
+          <button class="btn-secondary small" id="sp-folder-mgr">Yönetici</button>
+        </div>
+        ${
+          items.length === 0
+            ? `<div class="empty-state">Bu klasörde yer imi yok.</div>`
+            : `<div class="card" style="padding:8px;margin-bottom:0">
+                ${items
+                  .map((bm) => {
+                    const fav = showIcons ? faviconUrlFor(bm.url, '') : '';
+                    return `
+                    <div class="list-row" data-sp-bm-id="${escapeHtml(bm.id)}" style="padding:8px 10px">
+                      ${
+                        showIcons
+                          ? `<span class="bm-row-fav">${fav ? `<img src="${escapeHtml(fav)}" alt="">` : escapeHtml((bm.title || 'Y').slice(0, 1).toUpperCase())}</span>`
+                          : ''
+                      }
+                      <div class="list-row-main" data-sp-bm-open="${escapeHtml(bm.id)}">
+                        <div class="list-row-title">${escapeHtml(bm.title)}</div>
+                        <div class="list-row-sub">${escapeHtml(bm.url)}</div>
+                      </div>
+                      <button class="icon-btn small" data-sp-bm-edit="${escapeHtml(bm.id)}" title="Düzenle">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                      </button>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      `;
+
+      document.getElementById('sp-folder-add')?.addEventListener('click', () => {
+        openBookmarkForm('add', { folder: activeFolderName });
+      });
+      document.getElementById('sp-folder-mgr')?.addEventListener('click', () => {
+        bookmarksSelectedFolder = activeFolderName;
+        setSidePanel(null);
+        post({ type: 'newTab', url: 'rust://bookmarks' });
+      });
+
+      el.sidePanelBody.querySelectorAll('[data-sp-bm-open]').forEach((node) => {
+        const bm = items.find((x) => x.id === node.dataset.spBmOpen);
+        if (!bm) return;
+        node.addEventListener('click', () => openBookmark(bm));
+      });
+      el.sidePanelBody.querySelectorAll('[data-sp-bm-edit]').forEach((btn) => {
+        const bm = items.find((x) => x.id === btn.dataset.spBmEdit);
+        if (!bm) return;
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          openBookmarkForm('edit', bm);
+        });
+      });
+      el.sidePanelBody.querySelectorAll('[data-sp-bm-id]').forEach((row) => {
+        const bm = items.find((x) => x.id === row.dataset.spBmId);
+        if (!bm) return;
+        row.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          openBookmarkContextMenu(bm, e.clientX, e.clientY, 'vertical');
+        });
       });
       return;
     }
@@ -741,7 +1176,8 @@
         <button class="menu-item" data-m="find"><span>Sayfada Bul</span><span class="menu-shortcut">Ctrl+F</span></button>
         <div class="menu-divider"></div>
         <button class="menu-item" data-m="toggleLayout"><span>Sekme Düzeni: ${state.settings.tabLayout === 'horizontal' ? 'Yatay' : 'Dikey'}</span><span class="menu-shortcut">Değiştir</span></button>
-        <button class="menu-item" data-m="toggleTheme"><span>Tema: ${state.settings.theme === 'dark' ? 'Koyu' : 'Açık'}</span><span class="menu-shortcut">Değiştir</span></button>
+        <button class="menu-item" data-m="toggleTheme"><span>Tema: ${themeLabel(state.settings.theme)}</span><span class="menu-shortcut">Değiştir</span></button>
+        <button class="menu-item" data-m="importChrome"><span>Chrome'dan Verileri Aktar</span><span class="menu-shortcut">İçe Aktar</span></button>
         <button class="menu-item" data-m="devtools"><span>Geliştirici Araçları</span><span class="menu-shortcut">F12</span></button>
         <div class="menu-divider"></div>
         <button class="menu-item" data-m="settings"><span>Ayarlar</span><span class="menu-shortcut">rust://settings</span></button>
@@ -764,13 +1200,16 @@
           if (m === 'find') toggleFindBar(true);
           if (m === 'devtools') post({ type: 'openDevTools' });
           if (m === 'settings') post({ type: 'newTab', url: 'rust://settings' });
+          if (m === 'importChrome') post({ type: 'importChromeData' });
           if (m === 'toggleLayout') {
             const next = state.settings.tabLayout === 'horizontal' ? 'vertical' : 'horizontal';
-            post({ type: 'updateSettings', settings: { ...state.settings, tabLayout: next } });
+            patchSettings({ tabLayout: next });
           }
           if (m === 'toggleTheme') {
-            const next = state.settings.theme === 'dark' ? 'light' : 'dark';
-            post({ type: 'updateSettings', settings: { ...state.settings, theme: next } });
+            const order = ['dark', 'purple', 'light'];
+            const idx = order.indexOf(state.settings.theme);
+            const next = order[(idx + 1) % order.length];
+            patchSettings({ theme: next });
           }
         });
       });
@@ -789,15 +1228,19 @@
     el.internalPage.classList.remove('hidden');
     const route = tab.url.trim().toLowerCase();
 
-    // Avoid blowing away focused inputs on live ticks when on settings/history/bookmarks/extensions.
-    const focusedInside = el.internalPage.contains(document.activeElement) && document.activeElement.tagName === 'INPUT';
+    const focusedInside =
+      el.internalPage.contains(document.activeElement) &&
+      (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT');
     const dlSig = state.downloads
       .map((d) => `${d.id}:${d.state}:${d.receivedBytes}:${d.totalBytes}`)
       .join(',');
     const extSig = state.extensions
       .map((e) => `${e.id}:${e.enabled}:${e.name}`)
       .join(',');
-    const renderKey = `${route}:${state.totalBlocked}:${state.ramMb}:${state.sleepingCount}:${state.bookmarks.length}:${state.history.length}:${dlSig}:${extSig}:${JSON.stringify(state.settings)}`;
+    const bmSig = state.bookmarks
+      .map((b) => `${b.id}:${b.title}:${b.url}:${b.folder || ''}`)
+      .join('|');
+    const renderKey = `${route}:${settingsSection}:${bookmarksSelectedFolder}:${confirmClearBookmarks}:${renamingFolderKey || ''}:${state.totalBlocked}:${state.ramMb}:${state.sleepingCount}:${bmSig}:${state.history.length}:${dlSig}:${extSig}:${JSON.stringify(state.settings)}`;
     if (!force && focusedInside && lastInternalKey.startsWith(route)) {
       return;
     }
@@ -828,7 +1271,11 @@
       <div class="newtab-wrap">
         <div class="newtab-brand">
           <div class="newtab-logo ${state.incognito ? 'incognito' : ''}">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 6.36 15.36"/><circle cx="12" cy="12" r="3"/></svg>
+            ${
+              state.incognito
+                ? `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12h20"/><path d="M5 12 7 5h10l2 7"/><circle cx="8" cy="17" r="3"/><circle cx="16" cy="17" r="3"/><path d="M11 17h2"/></svg>`
+                : brandLogoSvg(58, 'newtab')
+            }
           </div>
           <h1>${state.incognito ? 'Gizli Gezinme' : 'Rust Browser'}</h1>
           ${
@@ -887,15 +1334,248 @@
 
   function renderSettingsPage() {
     const s = state.settings;
-    el.internalPage.innerHTML = `
-      <div class="page-container">
+    const bmMode = effectiveBookmarksBarMode();
+    const folders = state.bookmarkFolders || [];
+    const navItems = [
+      { id: 'appearance', label: 'Görünüm ve Tema', icon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="13.5" cy="6.5" r="1.5"/><circle cx="17.5" cy="10.5" r="1.5"/><circle cx="8.5" cy="7.5" r="1.5"/><circle cx="6.5" cy="12.5" r="1.5"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.9 0 1.6-.7 1.6-1.6 0-.4-.2-.8-.4-1.1-.3-.3-.4-.7-.4-1.1 0-.9.7-1.6 1.6-1.6H16c3.3 0 6-2.7 6-6 0-4.9-4.5-8.6-10-8.6Z"/></svg>` },
+      { id: 'bookmarks', label: 'Yer İmleri Ayarları', icon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>` },
+      { id: 'privacy', label: 'Reklam Engelleyici ve Gizlilik', icon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>` },
+      { id: 'memory', label: 'Bellek Tasarrufu (BT)', icon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>` },
+      { id: 'search', label: 'Arama ve Başlangıç', icon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>` },
+      { id: 'extensions', label: 'Uzantılar ve Mağaza', icon: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>` },
+    ];
+
+    let contentHtml = '';
+
+    if (settingsSection === 'appearance') {
+      contentHtml = `
         <div class="page-header">
           <div>
-            <h1 class="page-title">Ayarlar</h1>
-            <p class="page-subtitle">Reklam engelleyici, bellek tasarrufu, görünüm ve arama tercihleri</p>
+            <h1 class="page-title">Görünüm ve Tema</h1>
+            <p class="page-subtitle">Arayüz renk paleti ve sekme çubuğu düzeni</p>
           </div>
         </div>
+        <section class="card">
+          <div class="card-title">Renk Teması</div>
+          <div class="theme-cards-grid">
+            <button class="theme-card ${s.theme === 'dark' ? 'selected' : ''}" data-pick-theme="dark">
+              <div class="theme-preview" style="background:#070709">
+                <div class="theme-preview-tabs">
+                  <div class="theme-preview-tab" style="background:#0E0E12;border:1px solid #20202A"></div>
+                  <div class="theme-preview-tab" style="background:#141419"></div>
+                </div>
+                <div class="theme-preview-bar" style="background:#09090D;border:1px solid #20202A">
+                  <div class="theme-preview-dot" style="background:#FF8A1E"></div>
+                  <div class="theme-preview-dot" style="background:#FFD028"></div>
+                </div>
+                <div class="theme-preview-body" style="background:#141419">
+                  <div class="theme-preview-pill" style="background:#FF8A1E"></div>
+                </div>
+              </div>
+              <div class="theme-card-meta">
+                <div>
+                  <div class="theme-card-name">Siyah</div>
+                  <div class="theme-card-sub">Ana Tema · Obsidyen</div>
+                </div>
+                ${s.theme === 'dark' ? `<span class="badge accent">Aktif</span>` : ''}
+              </div>
+            </button>
 
+            <button class="theme-card ${s.theme === 'purple' ? 'selected' : ''}" data-pick-theme="purple">
+              <div class="theme-preview" style="background:#0B0714">
+                <div class="theme-preview-tabs">
+                  <div class="theme-preview-tab" style="background:#130D22;border:1px solid #2E204D"></div>
+                  <div class="theme-preview-tab" style="background:#1B1230"></div>
+                </div>
+                <div class="theme-preview-bar" style="background:#0E091A;border:1px solid #2E204D">
+                  <div class="theme-preview-dot" style="background:#A855F7"></div>
+                  <div class="theme-preview-dot" style="background:#C084FC"></div>
+                </div>
+                <div class="theme-preview-body" style="background:#1B1230">
+                  <div class="theme-preview-pill" style="background:#A855F7"></div>
+                </div>
+              </div>
+              <div class="theme-card-meta">
+                <div>
+                  <div class="theme-card-name">Mor</div>
+                  <div class="theme-card-sub">İkincil Tema · Gece Moru</div>
+                </div>
+                ${s.theme === 'purple' ? `<span class="badge accent">Aktif</span>` : ''}
+              </div>
+            </button>
+
+            <button class="theme-card ${s.theme === 'light' ? 'selected' : ''}" data-pick-theme="light">
+              <div class="theme-preview" style="background:#E6E9EF;border-color:#D6DBE5">
+                <div class="theme-preview-tabs">
+                  <div class="theme-preview-tab" style="background:#F5F6F9;border:1px solid #D6DBE5"></div>
+                  <div class="theme-preview-tab" style="background:#FFFFFF"></div>
+                </div>
+                <div class="theme-preview-bar" style="background:#ECEFF4;border:1px solid #D6DBE5">
+                  <div class="theme-preview-dot" style="background:#E06B14"></div>
+                  <div class="theme-preview-dot" style="background:#0D9468"></div>
+                </div>
+                <div class="theme-preview-body" style="background:#FFFFFF">
+                  <div class="theme-preview-pill" style="background:#E06B14"></div>
+                </div>
+              </div>
+              <div class="theme-card-meta">
+                <div>
+                  <div class="theme-card-name">Açık</div>
+                  <div class="theme-card-sub">Aydınlık Arayüz</div>
+                </div>
+                ${s.theme === 'light' ? `<span class="badge accent">Aktif</span>` : ''}
+              </div>
+            </button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-title">Sekme Düzeni</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Sekme Çubuğu Konumu</span>
+              <span class="setting-desc">Üstte klasik yatay Chrome sekmeleri veya solda dikey sekme kenar çubuğu</span>
+            </div>
+            <select class="select-input" id="set-layout">
+              <option value="horizontal" ${s.tabLayout === 'horizontal' ? 'selected' : ''}>Yatay Sekmeler</option>
+              <option value="vertical" ${s.tabLayout === 'vertical' ? 'selected' : ''}>Dikey Kenar Çubuğu</option>
+            </select>
+          </div>
+        </section>
+      `;
+    } else if (settingsSection === 'bookmarks') {
+      const folderRows =
+        folders.length === 0
+          ? `<div class="setting-desc" style="padding:6px 0">Henüz özel klasör bulunmuyor. Yer imlerini düzenlerken klasör adı yazabilirsiniz.</div>`
+          : folders
+              .map((folder) => {
+                const count = state.bookmarks.filter((b) => (b.folder || '').trim() === folder).length;
+                const isRenaming = renamingFolderKey === folder;
+                return `
+                  <div class="setting-row">
+                    <div class="setting-info" style="flex:1">
+                      ${
+                        isRenaming
+                          ? `<div class="inline-form" style="margin-top:0">
+                              <input class="text-input" id="set-rename-folder-inp" value="${escapeHtml(folder)}" />
+                              <button class="btn-primary small" id="set-rename-folder-save">Kaydet</button>
+                              <button class="btn-secondary small" id="set-rename-folder-cancel">İptal</button>
+                            </div>`
+                          : `<span class="setting-name">${escapeHtml(folder)}</span>
+                             <span class="setting-desc">${count} yer imi</span>`
+                      }
+                    </div>
+                    ${
+                      isRenaming
+                        ? ''
+                        : `<button class="btn-secondary small" data-rename-folder="${escapeHtml(folder)}">Yeniden Adlandır</button>`
+                    }
+                  </div>`;
+              })
+              .join('');
+
+      contentHtml = `
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Yer İmleri Ayarları</h1>
+            <p class="page-subtitle">Yer imleri çubuğu, klasörler ve Google Chrome veri aktarımı</p>
+          </div>
+          <span class="badge accent">${state.bookmarks.length} yer imi</span>
+        </div>
+
+        <section class="card">
+          <div class="card-title">Yer İmleri Çubuğu Görünümü</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Çubuk Görünürlüğü</span>
+              <span class="setting-desc">Hızlı geçiş kısayolu: Ctrl+Shift+B</span>
+            </div>
+            <select class="select-input" id="set-bm-mode">
+              <option value="always" ${bmMode === 'always' ? 'selected' : ''}>Her zaman göster</option>
+              <option value="newTabOnly" ${bmMode === 'newTabOnly' ? 'selected' : ''}>Sadece Yeni Sekmede</option>
+              <option value="hidden" ${bmMode === 'hidden' ? 'selected' : ''}>Gizli</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Site Simgelerini Göster</span>
+              <span class="setting-desc">Yer imleri çubuğu ve yöneticisinde site ikonlarını (favicon) gösterir</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="set-bm-icons" ${s.bookmarksShowIcons !== false ? 'checked' : ''}>
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Kompakt Görünüm</span>
+              <span class="setting-desc">Çubukta daha fazla yer imi görmek için ince aralıklar kullanır</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="set-bm-compact" ${s.bookmarksCompact ? 'checked' : ''}>
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Tıklayınca Yeni Sekmede Aç</span>
+              <span class="setting-desc">Yer imine sol tıkladığınızda mevcut sekme yerine yeni sekmede açar</span>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="set-bm-newtab" ${s.bookmarksOpenInNewTab ? 'checked' : ''}>
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-title">İçe / Dışa Aktarma ve Yönetim</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Google Chrome'dan Verileri Aktar</span>
+              <span class="setting-desc">Yerel Chrome profilindeki yer imleri, geçmiş ve indirmeleri Rust Browser'a aktarır</span>
+            </div>
+            <button class="btn-primary small" id="set-import-chrome" ${state.incognito ? 'disabled' : ''}>Google Chrome'dan Verileri Aktar</button>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Yedekle ve Yönet</span>
+              <span class="setting-desc">Netscape HTML formatında dışa aktarın veya tam yöneticiyi açın</span>
+            </div>
+            <div class="list-row-actions">
+              <button class="btn-secondary small" id="set-export-bm">HTML Olarak Dışa Aktar</button>
+              <button class="btn-secondary small" id="set-open-bm-mgr">Yer İmi Yöneticisi</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Tüm Yer İmlerini Sil</span>
+              <span class="setting-desc">Bu işlem tüm kayıtlı yer imlerini ve klasörleri kalıcı olarak temizler</span>
+            </div>
+            ${
+              confirmClearBookmarks
+                ? `<div class="list-row-actions">
+                    <button class="btn-danger small" id="set-clear-bm-confirm">Eminim, Hepsini Sil</button>
+                    <button class="btn-secondary small" id="set-clear-bm-cancel">Vazgeç</button>
+                  </div>`
+                : `<button class="btn-danger small" id="set-clear-bm-ask" ${state.bookmarks.length === 0 ? 'disabled' : ''}>Tüm Yer İmlerini Sil</button>`
+            }
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-title"><span>Yer İmi Klasörleri</span><span class="badge">${folders.length}</span></div>
+          ${folderRows}
+        </section>
+      `;
+    } else if (settingsSection === 'privacy') {
+      contentHtml = `
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Reklam Engelleyici ve Gizlilik</h1>
+            <p class="page-subtitle">Ağ filtreleme kuralları, beyaz liste ve tarama verileri</p>
+          </div>
+        </div>
         <section class="card">
           <div class="card-title">Reklam ve İzleyici Engelleyici</div>
           <div class="setting-row">
@@ -945,7 +1625,43 @@
         </section>
 
         <section class="card">
-          <div class="card-title"><span>Performans ve Bellek Tasarrufu</span><span class="badge ok">${state.ramMb} MB · ${state.sleepingCount} uyuyor</span></div>
+          <div class="card-title">Tarama Verilerini Temizle</div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Geçmiş ve İndirmeler</span>
+              <span class="setting-desc">${state.history.length} geçmiş kaydı · ${state.downloads.length} indirme kaydı</span>
+            </div>
+            <div class="list-row-actions">
+              <button class="btn-danger small" id="set-clear-history">Geçmişi Temizle</button>
+              <button class="btn-secondary small" id="set-clear-downloads">İndirmeleri Temizle</button>
+            </div>
+          </div>
+        </section>
+      `;
+    } else if (settingsSection === 'memory') {
+      contentHtml = `
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Bellek Tasarrufu (BT)</h1>
+            <p class="page-subtitle">Arka plan sekmelerini dondurarak RAM kullanımını minimumda tutun</p>
+          </div>
+        </div>
+        <div class="stats-strip" style="margin-bottom:14px">
+          <div class="stat-card">
+            <span class="stat-value accent">${state.ramMb} MB</span>
+            <span class="stat-label">Canlı Toplam RAM</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-value">${state.sleepingCount}</span>
+            <span class="stat-label">Uyuyan Sekme</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-value">${state.tabs.length}</span>
+            <span class="stat-label">Toplam Açık Sekme</span>
+          </div>
+        </div>
+        <section class="card">
+          <div class="card-title">Uyutma Politikası</div>
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-name">Arka Plan Sekmelerini Uyutma Süresi</span>
@@ -967,43 +1683,17 @@
             <button class="btn-primary small" id="set-sleep-now">Şimdi Uyut</button>
           </div>
         </section>
-
+      `;
+    } else if (settingsSection === 'search') {
+      contentHtml = `
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Arama ve Başlangıç</h1>
+            <p class="page-subtitle">Varsayılan arama motoru ve oturum kurtarma ayarları</p>
+          </div>
+        </div>
         <section class="card">
-          <div class="card-title">Görünüm ve Düzen</div>
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-name">Tema</span>
-              <span class="setting-desc">Koyu veya açık arayüz teması</span>
-            </div>
-            <select class="select-input" id="set-theme">
-              <option value="dark" ${s.theme === 'dark' ? 'selected' : ''}>Koyu</option>
-              <option value="light" ${s.theme === 'light' ? 'selected' : ''}>Açık</option>
-            </select>
-          </div>
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-name">Sekme Düzeni</span>
-              <span class="setting-desc">Üstte yatay sekmeler veya solda dikey sekme kenar çubuğu</span>
-            </div>
-            <select class="select-input" id="set-layout">
-              <option value="horizontal" ${s.tabLayout === 'horizontal' ? 'selected' : ''}>Yatay</option>
-              <option value="vertical" ${s.tabLayout === 'vertical' ? 'selected' : ''}>Dikey</option>
-            </select>
-          </div>
-          <div class="setting-row">
-            <div class="setting-info">
-              <span class="setting-name">Yer İmleri Çubuğunu Göster</span>
-              <span class="setting-desc">Kısayol: Ctrl+Shift+B</span>
-            </div>
-            <label class="switch">
-              <input type="checkbox" id="set-bm-bar" ${s.showBookmarksBar ? 'checked' : ''}>
-              <span class="switch-slider"></span>
-            </label>
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-title">Arama Motoru ve Oturum</div>
+          <div class="card-title">Arama Motoru</div>
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-name">Varsayılan Arama Motoru</span>
@@ -1016,10 +1706,13 @@
               <option value="yandex" ${s.searchEngine === 'yandex' ? 'selected' : ''}>Yandex</option>
             </select>
           </div>
+        </section>
+        <section class="card">
+          <div class="card-title">Başlangıç</div>
           <div class="setting-row">
             <div class="setting-info">
               <span class="setting-name">Başlangıçta Oturumu Geri Yükle</span>
-              <span class="setting-desc">Arka plan sekmeleri tıklanana kadar bellek harcamadan bekler</span>
+              <span class="setting-desc">Arka plan sekmeleri tıklanana kadar sıfır bellek harcayarak uyku halinde bekler</span>
             </div>
             <label class="switch">
               <input type="checkbox" id="set-restore" ${s.restoreSession ? 'checked' : ''}>
@@ -1027,35 +1720,147 @@
             </label>
           </div>
         </section>
-
+      `;
+    } else if (settingsSection === 'extensions') {
+      const enabledCount = state.extensions.filter((e) => e.enabled).length;
+      contentHtml = `
+        <div class="page-header">
+          <div>
+            <h1 class="page-title">Uzantılar ve Chrome Mağazası</h1>
+            <p class="page-subtitle">Manifest V3 ve Chrome Web Mağazası (.crx) uzantı desteği</p>
+          </div>
+        </div>
+        <div class="stats-strip" style="grid-template-columns:1fr 1fr;margin-bottom:14px">
+          <div class="stat-card">
+            <span class="stat-value">${state.extensions.length}</span>
+            <span class="stat-label">Kurulu Uzantı</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-value accent">${enabledCount}</span>
+            <span class="stat-label">Etkin Uzantı</span>
+          </div>
+        </div>
         <section class="card">
-          <div class="card-title">Gizlilik ve Tarama Verileri</div>
+          <div class="card-title">Hızlı İşlemler</div>
           <div class="setting-row">
             <div class="setting-info">
-              <span class="setting-name">Tarama Geçmişi ve İndirme Listesi</span>
-              <span class="setting-desc">Kaydedilmiş geçmiş veya indirme geçmişini temizleyin</span>
+              <span class="setting-name">Uzantı Yöneticisi</span>
+              <span class="setting-desc">Yüklü uzantıları etkinleştirin, devre dışı bırakın veya kaldırın</span>
             </div>
-            <div class="list-row-actions">
-              <button class="btn-danger small" id="set-clear-history">Geçmişi Temizle</button>
-              <button class="btn-secondary small" id="set-clear-downloads">İndirmeleri Temizle</button>
+            <button class="btn-secondary small" id="set-open-ext-mgr">Uzantıları Yönet</button>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Chrome Web Mağazası</span>
+              <span class="setting-desc">Herhangi bir uzantı sayfasında üstteki Kur çubuğuyla tek tıkla yükleyin</span>
             </div>
+            <button class="btn-primary small" id="set-open-cws">Chrome Mağazasını Aç</button>
+          </div>
+          <div class="setting-row">
+            <div class="setting-info">
+              <span class="setting-name">Paketlenmemiş Uzantı Yükle</span>
+              <span class="setting-desc">Bilgisayarınızdan manifest.json içeren bir klasör seçin</span>
+            </div>
+            <button class="btn-secondary small" id="set-pick-unpacked">Klasör Seç</button>
           </div>
         </section>
+      `;
+    }
+
+    el.internalPage.innerHTML = `
+      <div class="settings-shell">
+        <nav class="settings-nav">
+          <div class="settings-nav-heading">Ayarlar</div>
+          ${navItems
+            .map(
+              (item) => `
+            <button class="settings-nav-item ${settingsSection === item.id ? 'active' : ''}" data-set-nav="${item.id}">
+              ${item.icon}
+              <span>${escapeHtml(item.label)}</span>
+            </button>`
+            )
+            .join('')}
+        </nav>
+        <div class="settings-content">${contentHtml}</div>
       </div>
     `;
 
-    const patchSettings = (patch) => {
-      post({ type: 'updateSettings', settings: { ...state.settings, ...patch } });
-    };
+    el.internalPage.querySelectorAll('[data-set-nav]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        settingsSection = btn.dataset.setNav;
+        confirmClearBookmarks = false;
+        renamingFolderKey = null;
+        renderInternalPage(true);
+      });
+    });
 
-    document.getElementById('set-adblock')?.addEventListener('change', (e) => patchSettings({ adblockEnabled: e.target.checked }));
-    document.getElementById('set-sleep-timeout')?.addEventListener('change', (e) => patchSettings({ sleepTimeoutSecs: Number(e.target.value) }));
-    document.getElementById('set-sleep-now')?.addEventListener('click', () => post({ type: 'sleepBackgroundTabs' }));
-    document.getElementById('set-theme')?.addEventListener('change', (e) => patchSettings({ theme: e.target.value }));
+    // Appearance bindings
+    el.internalPage.querySelectorAll('[data-pick-theme]').forEach((card) => {
+      card.addEventListener('click', () => patchSettings({ theme: card.dataset.pickTheme }));
+    });
     document.getElementById('set-layout')?.addEventListener('change', (e) => patchSettings({ tabLayout: e.target.value }));
-    document.getElementById('set-bm-bar')?.addEventListener('change', (e) => patchSettings({ showBookmarksBar: e.target.checked }));
-    document.getElementById('set-engine')?.addEventListener('change', (e) => patchSettings({ searchEngine: e.target.value }));
-    document.getElementById('set-restore')?.addEventListener('change', (e) => patchSettings({ restoreSession: e.target.checked }));
+
+    // Bookmarks bindings
+    document.getElementById('set-bm-mode')?.addEventListener('change', (e) => patchSettings({ bookmarksBarMode: e.target.value }));
+    document.getElementById('set-bm-icons')?.addEventListener('change', (e) => patchSettings({ bookmarksShowIcons: e.target.checked }));
+    document.getElementById('set-bm-compact')?.addEventListener('change', (e) => patchSettings({ bookmarksCompact: e.target.checked }));
+    document.getElementById('set-bm-newtab')?.addEventListener('change', (e) => patchSettings({ bookmarksOpenInNewTab: e.target.checked }));
+    document.getElementById('set-import-chrome')?.addEventListener('click', () => post({ type: 'importChromeData' }));
+    document.getElementById('set-export-bm')?.addEventListener('click', () => post({ type: 'exportBookmarksHtml' }));
+    document.getElementById('set-open-bm-mgr')?.addEventListener('click', () => post({ type: 'newTab', url: 'rust://bookmarks' }));
+    document.getElementById('set-clear-bm-ask')?.addEventListener('click', () => {
+      confirmClearBookmarks = true;
+      renderInternalPage(true);
+    });
+    document.getElementById('set-clear-bm-cancel')?.addEventListener('click', () => {
+      confirmClearBookmarks = false;
+      renderInternalPage(true);
+    });
+    document.getElementById('set-clear-bm-confirm')?.addEventListener('click', () => {
+      confirmClearBookmarks = false;
+      post({ type: 'clearBookmarks' });
+    });
+
+    el.internalPage.querySelectorAll('[data-rename-folder]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        renamingFolderKey = btn.dataset.renameFolder;
+        renderInternalPage(true);
+        requestAnimationFrame(() => {
+          const inp = document.getElementById('set-rename-folder-inp');
+          if (inp) {
+            inp.focus();
+            inp.select();
+          }
+        });
+      });
+    });
+    const commitFolderRename = () => {
+      const inp = document.getElementById('set-rename-folder-inp');
+      if (!inp || !renamingFolderKey) return;
+      const oldName = renamingFolderKey;
+      const newName = inp.value.trim();
+      renamingFolderKey = null;
+      if (newName && newName !== oldName) {
+        post({ type: 'renameBookmarkFolder', oldName, newName });
+      } else {
+        renderInternalPage(true);
+      }
+    };
+    document.getElementById('set-rename-folder-save')?.addEventListener('click', commitFolderRename);
+    document.getElementById('set-rename-folder-cancel')?.addEventListener('click', () => {
+      renamingFolderKey = null;
+      renderInternalPage(true);
+    });
+    document.getElementById('set-rename-folder-inp')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') commitFolderRename();
+      if (e.key === 'Escape') {
+        renamingFolderKey = null;
+        renderInternalPage(true);
+      }
+    });
+
+    // Privacy bindings
+    document.getElementById('set-adblock')?.addEventListener('change', (e) => patchSettings({ adblockEnabled: e.target.checked }));
     document.getElementById('set-clear-history')?.addEventListener('click', () => post({ type: 'clearHistory' }));
     document.getElementById('set-clear-downloads')?.addEventListener('click', () => post({ type: 'clearDownloads' }));
 
@@ -1089,6 +1894,19 @@
     el.internalPage.querySelectorAll('[data-rm-cd]').forEach((b) =>
       b.addEventListener('click', () => post({ type: 'removeCustomDomain', domain: b.dataset.rmCd }))
     );
+
+    // Memory bindings
+    document.getElementById('set-sleep-timeout')?.addEventListener('change', (e) => patchSettings({ sleepTimeoutSecs: Number(e.target.value) }));
+    document.getElementById('set-sleep-now')?.addEventListener('click', () => post({ type: 'sleepBackgroundTabs' }));
+
+    // Search bindings
+    document.getElementById('set-engine')?.addEventListener('change', (e) => patchSettings({ searchEngine: e.target.value }));
+    document.getElementById('set-restore')?.addEventListener('change', (e) => patchSettings({ restoreSession: e.target.checked }));
+
+    // Extensions bindings
+    document.getElementById('set-open-ext-mgr')?.addEventListener('click', () => post({ type: 'newTab', url: 'rust://extensions' }));
+    document.getElementById('set-open-cws')?.addEventListener('click', () => post({ type: 'newTab', url: 'https://chromewebstore.google.com' }));
+    document.getElementById('set-pick-unpacked')?.addEventListener('click', () => post({ type: 'pickUnpackedExtension' }));
   }
 
   function renderHistoryPage() {
@@ -1105,7 +1923,7 @@
             <p class="page-subtitle">${state.history.length} kayıt</p>
           </div>
           <div class="list-row-actions">
-            <input class="text-input" id="hist-search" placeholder="Geçmişte ara..." value="${escapeHtml(historyQuery)}" style="width:240px" />
+            <input class="text-input search-pill" id="hist-search" placeholder="Geçmişte ara..." value="${escapeHtml(historyQuery)}" style="width:250px" />
             <button class="btn-danger" id="hist-clear">Geçmişi Temizle</button>
           </div>
         </div>
@@ -1152,43 +1970,174 @@
   }
 
   function renderBookmarksPage() {
+    const folders = state.bookmarkFolders || [];
+    if (
+      bookmarksSelectedFolder !== '__all__' &&
+      bookmarksSelectedFolder !== '' &&
+      !folders.includes(bookmarksSelectedFolder)
+    ) {
+      bookmarksSelectedFolder = '__all__';
+    }
+
     const q = bookmarksQuery.trim().toLowerCase();
-    const filtered = state.bookmarks.filter(
-      (b) => !q || b.title.toLowerCase().includes(q) || b.url.toLowerCase().includes(q)
-    );
+    const rootCount = state.bookmarks.filter((b) => !(b.folder || '').trim()).length;
+    const filtered = state.bookmarks.filter((b) => {
+      const folder = (b.folder || '').trim();
+      if (bookmarksSelectedFolder === '' && folder !== '') return false;
+      if (bookmarksSelectedFolder !== '__all__' && bookmarksSelectedFolder !== '' && folder !== bookmarksSelectedFolder) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        b.title.toLowerCase().includes(q) ||
+        b.url.toLowerCase().includes(q) ||
+        folder.toLowerCase().includes(q)
+      );
+    });
+
+    const showIcons = state.settings.bookmarksShowIcons !== false;
+    const currentFolderTitle =
+      bookmarksSelectedFolder === '__all__'
+        ? 'Tüm Yer İmleri'
+        : bookmarksSelectedFolder === ''
+          ? 'Yer İmleri Çubuğu'
+          : bookmarksSelectedFolder;
 
     el.internalPage.innerHTML = `
-      <div class="page-container">
-        <div class="page-header">
-          <div>
-            <h1 class="page-title">Yer İmleri</h1>
-            <p class="page-subtitle">${state.bookmarks.length} yer imi</p>
+      <div class="bm-manager-shell">
+        <aside class="bm-folder-tree">
+          <div class="settings-nav-heading">Klasörler</div>
+          <button class="folder-tree-item ${bookmarksSelectedFolder === '__all__' ? 'active' : ''}" data-bm-folder="__all__">
+            <span class="folder-tree-left">${folderIconSvg(14)}<span class="folder-tree-name">Tümü</span></span>
+            <span class="badge">${state.bookmarks.length}</span>
+          </button>
+          <button class="folder-tree-item ${bookmarksSelectedFolder === '' ? 'active' : ''}" data-bm-folder="">
+            <span class="folder-tree-left">${folderIconSvg(14)}<span class="folder-tree-name">Yer İmleri Çubuğu</span></span>
+            <span class="badge">${rootCount}</span>
+          </button>
+          ${folders
+            .map((folder) => {
+              const cnt = state.bookmarks.filter((b) => (b.folder || '').trim() === folder).length;
+              const isRenaming = renamingFolderKey === folder;
+              if (isRenaming) {
+                return `
+                  <div class="inline-form" style="margin:4px 0;gap:4px">
+                    <input class="text-input" id="bm-mgr-rename-inp" value="${escapeHtml(folder)}" style="height:30px;padding:0 8px" />
+                    <button class="btn-primary small" id="bm-mgr-rename-save" style="padding:0 9px">✓</button>
+                  </div>`;
+              }
+              return `
+                <div class="folder-tree-item ${bookmarksSelectedFolder === folder ? 'active' : ''}" data-bm-folder="${escapeHtml(folder)}">
+                  <span class="folder-tree-left">${folderIconSvg(14)}<span class="folder-tree-name" title="${escapeHtml(folder)}">${escapeHtml(folder)}</span></span>
+                  <span class="folder-tree-right">
+                    <span class="badge">${cnt}</span>
+                    <button class="icon-btn small" data-bm-rename-folder="${escapeHtml(folder)}" title="Klasörü yeniden adlandır" style="width:22px;height:22px">
+                      <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+                    </button>
+                  </span>
+                </div>`;
+            })
+            .join('')}
+        </aside>
+
+        <div class="bm-manager-main">
+          <div class="page-header">
+            <div>
+              <h1 class="page-title">${escapeHtml(currentFolderTitle)}</h1>
+              <p class="page-subtitle">${filtered.length} yer imi gösteriliyor</p>
+            </div>
+            <div class="list-row-actions">
+              <input class="text-input search-pill" id="bm-search" placeholder="Yer imlerinde ara..." value="${escapeHtml(bookmarksQuery)}" style="width:220px" />
+              <button class="btn-primary small" id="bm-btn-add">+ Yeni Yer İmi</button>
+              <button class="btn-secondary small" id="bm-btn-import" ${state.incognito ? 'disabled' : ''}>Chrome'dan Aktar</button>
+              <button class="btn-secondary small" id="bm-btn-export">HTML Dışa Aktar</button>
+            </div>
           </div>
-          <input class="text-input" id="bm-search" placeholder="Yer imlerinde ara..." value="${escapeHtml(bookmarksQuery)}" style="width:240px" />
-        </div>
-        <div class="card">
-          ${
-            filtered.length === 0
-              ? `<div class="empty-state">Henüz yer imi eklenmemiş.</div>`
-              : filtered
-                  .map(
-                    (b) => `
-                  <div class="list-row">
-                    <div class="list-row-main" data-open-url="${escapeHtml(b.url)}">
-                      <div class="list-row-title">${escapeHtml(b.title)}</div>
-                      <div class="list-row-sub">${escapeHtml(b.url)}</div>
-                    </div>
-                    <div class="list-row-actions">
-                      <button class="btn-danger small" data-del-bm="${escapeHtml(b.id)}">Sil</button>
-                    </div>
-                  </div>`
-                  )
-                  .join('')
-          }
+
+          <div class="card">
+            ${
+              filtered.length === 0
+                ? `<div class="empty-state">Bu görünümde yer imi bulunamadı. "+ Yeni Yer İmi" veya "Chrome'dan Aktar" ile başlayabilirsiniz.</div>`
+                : filtered
+                    .map((b) => {
+                      const fav = showIcons ? faviconUrlFor(b.url, '') : '';
+                      const folderTag =
+                        bookmarksSelectedFolder === '__all__' && (b.folder || '').trim()
+                          ? `<span class="badge">${escapeHtml(b.folder)}</span>`
+                          : '';
+                      return `
+                        <div class="list-row" data-bm-row-id="${escapeHtml(b.id)}">
+                          ${
+                            showIcons
+                              ? `<span class="bm-row-fav">${fav ? `<img src="${escapeHtml(fav)}" alt="">` : escapeHtml((b.title || 'Y').slice(0, 1).toUpperCase())}</span>`
+                              : ''
+                          }
+                          <div class="list-row-main" data-bm-open-id="${escapeHtml(b.id)}">
+                            <div class="list-row-title">${escapeHtml(b.title)}</div>
+                            <div class="list-row-sub">${escapeHtml(b.url)}</div>
+                          </div>
+                          <div class="list-row-actions">
+                            ${folderTag}
+                            <button class="icon-btn small" data-bm-up="${escapeHtml(b.id)}" title="Yukarı taşı">↑</button>
+                            <button class="icon-btn small" data-bm-down="${escapeHtml(b.id)}" title="Aşağı taşı">↓</button>
+                            <button class="btn-secondary small" data-bm-edit="${escapeHtml(b.id)}">Düzenle</button>
+                            <button class="btn-danger small" data-del-bm="${escapeHtml(b.id)}">Sil</button>
+                          </div>
+                        </div>`;
+                    })
+                    .join('')
+            }
+          </div>
         </div>
       </div>
     `;
 
+    // Folder selection & rename
+    el.internalPage.querySelectorAll('[data-bm-folder]').forEach((node) => {
+      node.addEventListener('click', (e) => {
+        if (e.target.closest('[data-bm-rename-folder]')) return;
+        bookmarksSelectedFolder = node.dataset.bmFolder;
+        renamingFolderKey = null;
+        renderInternalPage(true);
+      });
+    });
+    el.internalPage.querySelectorAll('[data-bm-rename-folder]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        renamingFolderKey = btn.dataset.bmRenameFolder;
+        renderInternalPage(true);
+        requestAnimationFrame(() => {
+          const inp = document.getElementById('bm-mgr-rename-inp');
+          if (inp) {
+            inp.focus();
+            inp.select();
+          }
+        });
+      });
+    });
+    const commitMgrRename = () => {
+      const inp = document.getElementById('bm-mgr-rename-inp');
+      if (!inp || !renamingFolderKey) return;
+      const oldName = renamingFolderKey;
+      const newName = inp.value.trim();
+      renamingFolderKey = null;
+      if (newName && newName !== oldName) {
+        if (bookmarksSelectedFolder === oldName) bookmarksSelectedFolder = newName;
+        post({ type: 'renameBookmarkFolder', oldName, newName });
+      } else {
+        renderInternalPage(true);
+      }
+    };
+    document.getElementById('bm-mgr-rename-save')?.addEventListener('click', commitMgrRename);
+    document.getElementById('bm-mgr-rename-inp')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') commitMgrRename();
+      if (e.key === 'Escape') {
+        renamingFolderKey = null;
+        renderInternalPage(true);
+      }
+    });
+
+    // Search (caret-preserving)
     const searchInp = document.getElementById('bm-search');
     searchInp?.addEventListener('input', (e) => {
       const start = e.target.selectionStart ?? e.target.value.length;
@@ -1201,12 +2150,43 @@
         refreshed.setSelectionRange(start, end);
       }
     });
-    el.internalPage.querySelectorAll('[data-open-url]').forEach((n) =>
-      n.addEventListener('click', () => post({ type: 'navigate', input: n.dataset.openUrl }))
+
+    // Top actions
+    document.getElementById('bm-btn-add')?.addEventListener('click', () => {
+      const defaultFolder = bookmarksSelectedFolder === '__all__' ? '' : bookmarksSelectedFolder;
+      openBookmarkForm('add', { folder: defaultFolder });
+    });
+    document.getElementById('bm-btn-import')?.addEventListener('click', () => post({ type: 'importChromeData' }));
+    document.getElementById('bm-btn-export')?.addEventListener('click', () => post({ type: 'exportBookmarksHtml' }));
+
+    // Row actions & context menu
+    el.internalPage.querySelectorAll('[data-bm-open-id]').forEach((n) => {
+      const bm = state.bookmarks.find((x) => x.id === n.dataset.bmOpenId);
+      if (!bm) return;
+      n.addEventListener('click', () => openBookmark(bm));
+    });
+    el.internalPage.querySelectorAll('[data-bm-up]').forEach((b) =>
+      b.addEventListener('click', () => post({ type: 'moveBookmark', id: b.dataset.bmUp, delta: -1 }))
     );
+    el.internalPage.querySelectorAll('[data-bm-down]').forEach((b) =>
+      b.addEventListener('click', () => post({ type: 'moveBookmark', id: b.dataset.bmDown, delta: 1 }))
+    );
+    el.internalPage.querySelectorAll('[data-bm-edit]').forEach((b) => {
+      const bm = state.bookmarks.find((x) => x.id === b.dataset.bmEdit);
+      if (!bm) return;
+      b.addEventListener('click', () => openBookmarkForm('edit', bm));
+    });
     el.internalPage.querySelectorAll('[data-del-bm]').forEach((b) =>
       b.addEventListener('click', () => post({ type: 'deleteBookmark', id: b.dataset.delBm }))
     );
+    el.internalPage.querySelectorAll('[data-bm-row-id]').forEach((row) => {
+      const bm = state.bookmarks.find((x) => x.id === row.dataset.bmRowId);
+      if (!bm) return;
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        openBookmarkContextMenu(bm, e.clientX, e.clientY, 'vertical');
+      });
+    });
   }
 
   function renderDownloadsPage() {
@@ -1354,7 +2334,12 @@
     renderTabs();
     renderToolbar();
     renderInternalPage();
-    if (activePanel) renderSidePanel();
+    const sideFocused =
+      el.sidePanel.contains(document.activeElement) &&
+      (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT');
+    if (activePanel && activePanel !== 'bookmarkForm' && !sideFocused) {
+      renderSidePanel();
+    }
     requestAnimationFrame(syncLayoutRect);
   }
 
@@ -1383,7 +2368,7 @@
 
   el.btnLayoutQuick.addEventListener('click', () => {
     const next = state.settings.tabLayout === 'horizontal' ? 'vertical' : 'horizontal';
-    post({ type: 'updateSettings', settings: { ...state.settings, tabLayout: next } });
+    patchSettings({ tabLayout: next });
   });
 
   el.btnNewTabTop.addEventListener('click', () => post({ type: 'newTab' }));
@@ -1395,12 +2380,28 @@
   el.btnZoomChip.addEventListener('click', () => post({ type: 'zoomReset' }));
   el.btnBookmark.addEventListener('click', () => post({ type: 'toggleBookmark' }));
   el.btnShield.addEventListener('click', () => setSidePanel('shield'));
-  el.btnRamPill.addEventListener('click', () => setSidePanel('shield'));
+  el.btnRamPill.addEventListener('click', () => setSidePanel('memory'));
   el.btnDownloads.addEventListener('click', () => setSidePanel('downloads'));
   el.btnExtensions.addEventListener('click', () => setSidePanel('extensions'));
   el.btnMenu.addEventListener('click', () => setSidePanel('menu'));
   el.btnSidePanelClose.addEventListener('click', () => setSidePanel(null));
   el.btnBmAll.addEventListener('click', () => post({ type: 'newTab', url: 'rust://bookmarks' }));
+
+  // Bookmarks bar empty-area right-click & smooth wheel scroll
+  el.bookmarksBar.addEventListener('contextmenu', (e) => {
+    if (e.target.closest('.bm-chip') || e.target.closest('.bm-all-btn')) return;
+    e.preventDefault();
+    openBookmarksBarEmptyMenu(e.clientX, e.clientY);
+  });
+  el.bookmarksItems.addEventListener(
+    'wheel',
+    (e) => {
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        el.bookmarksItems.scrollLeft += e.deltaY;
+      }
+    },
+    { passive: true }
+  );
 
   el.btnCwsInstall.addEventListener('click', () => {
     if (state.cwsExtId) post({ type: 'installCwsExtension', extId: state.cwsExtId });
@@ -1495,7 +2496,7 @@
   // Global Escape handler inside shell
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (omniboxOpen || contextTabId !== null) {
+      if (omniboxOpen || contextMenuOpen) {
         closeOverlays();
       } else if (findOpen) {
         toggleFindBar(false);

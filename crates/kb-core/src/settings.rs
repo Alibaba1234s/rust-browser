@@ -15,6 +15,7 @@ pub enum SearchEngine {
 pub enum ThemeMode {
     #[default]
     Dark,
+    Purple,
     Light,
 }
 
@@ -24,6 +25,15 @@ pub enum TabLayout {
     #[default]
     Horizontal,
     Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum BookmarksBarMode {
+    #[default]
+    Always,
+    NewTabOnly,
+    Hidden,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +47,10 @@ pub struct BrowserSettings {
     pub theme: ThemeMode,
     pub tab_layout: TabLayout,
     pub show_bookmarks_bar: bool,
+    pub bookmarks_bar_mode: BookmarksBarMode,
+    pub bookmarks_show_icons: bool,
+    pub bookmarks_compact: bool,
+    pub bookmarks_open_in_new_tab: bool,
     pub restore_session: bool,
 }
 
@@ -51,6 +65,10 @@ impl Default for BrowserSettings {
             theme: ThemeMode::default(),
             tab_layout: TabLayout::default(),
             show_bookmarks_bar: true,
+            bookmarks_bar_mode: BookmarksBarMode::Always,
+            bookmarks_show_icons: true,
+            bookmarks_compact: false,
+            bookmarks_open_in_new_tab: false,
             restore_session: true,
         }
     }

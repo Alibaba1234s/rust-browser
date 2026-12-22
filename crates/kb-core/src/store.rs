@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::omnibox::is_internal_url;
 use crate::settings::BrowserSettings;
 
-const MAX_HISTORY_ENTRIES: usize = 2000;
+pub const MAX_HISTORY_ENTRIES: usize = 2000;
 static BOOKMARK_SEQ: AtomicU64 = AtomicU64::new(1);
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -18,6 +19,8 @@ pub struct Bookmark {
     pub id: String,
     pub title: String,
     pub url: String,
+    #[serde(default)]
+    pub folder: String,
     pub created_at: i64,
 }
 
@@ -152,7 +155,7 @@ impl BrowserStore {
     }
 
     pub fn search_history(&self, query: &str, limit: usize) -> Vec<HistoryEntry> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         if q.is_empty() {
             return self.history.iter().take(limit).cloned().collect();
         }
@@ -160,8 +163,7 @@ impl BrowserStore {
         self.history
             .iter()
             .filter(|entry| {
-                entry.title.to_ascii_lowercase().contains(&q)
-                    || entry.url.to_ascii_lowercase().contains(&q)
+                entry.title.to_lowercase().contains(&q) || entry.url.to_lowercase().contains(&q)
             })
             .take(limit)
             .cloned()
@@ -172,32 +174,175 @@ impl BrowserStore {
         self.history.clear();
     }
 
+    pub fn add_bookmark(&mut self, url: &str, title: &str, folder: &str) -> Bookmark {
+        let trimmed_url = url.trim();
+        let trimmed_folder = folder.trim();
+        let now = Utc::now();
+        let now_secs = now.timestamp();
+        let now_millis = now.timestamp_millis();
+        let seq = BOOKMARK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let display_title = if title.trim().is_empty() {
+            trimmed_url.to_string()
+        } else {
+            title.trim().to_string()
+        };
+
+        let bm = Bookmark {
+            id: format!("bm-{now_millis}-{seq}"),
+            title: display_title,
+            url: trimmed_url.to_string(),
+            folder: trimmed_folder.to_string(),
+            created_at: now_secs,
+        };
+        self.bookmarks.push(bm.clone());
+        bm
+    }
+
     pub fn toggle_bookmark(&mut self, url: &str, title: &str) -> bool {
-        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == url) {
+        let trimmed = url.trim();
+        if let Some(pos) = self.bookmarks.iter().position(|b| b.url == trimmed) {
             self.bookmarks.remove(pos);
             return false;
         }
-
-        let now_secs = Utc::now().timestamp();
-        let now_millis = Utc::now().timestamp_millis();
-        let seq = BOOKMARK_SEQ.fetch_add(1, Ordering::Relaxed);
-        let display_title = if title.trim().is_empty() {
-            url.to_string()
-        } else {
-            title.to_string()
-        };
-
-        self.bookmarks.push(Bookmark {
-            id: format!("bm-{now_millis}-{seq}"),
-            title: display_title,
-            url: url.to_string(),
-            created_at: now_secs,
-        });
+        let _ = self.add_bookmark(trimmed, title, "");
         true
     }
 
+    pub fn update_bookmark(&mut self, id: &str, title: &str, url: &str, folder: &str) -> bool {
+        let Some(bm) = self.bookmarks.iter_mut().find(|b| b.id == id) else {
+            return false;
+        };
+        let clean_url = url.trim();
+        if !clean_url.is_empty() {
+            bm.url = clean_url.to_string();
+        }
+        let clean_title = title.trim();
+        bm.title = if clean_title.is_empty() {
+            bm.url.clone()
+        } else {
+            clean_title.to_string()
+        };
+        bm.folder = folder.trim().to_string();
+        true
+    }
+
+    pub fn delete_bookmark(&mut self, id: &str) -> bool {
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|b| b.id != id);
+        self.bookmarks.len() != before
+    }
+
+    pub fn move_bookmark(&mut self, id: &str, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let Some(pos) = self.bookmarks.iter().position(|b| b.id == id) else {
+            return false;
+        };
+        let folder = self.bookmarks[pos].folder.clone();
+        // Move relative to siblings in the same folder so visual order shifts cleanly
+        let sibling_indices: Vec<usize> = self
+            .bookmarks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.folder == folder)
+            .map(|(i, _)| i)
+            .collect();
+        let Some(sib_pos) = sibling_indices.iter().position(|&i| i == pos) else {
+            return false;
+        };
+        let target_sib_pos = if delta < 0 {
+            sib_pos.saturating_sub((-delta) as usize)
+        } else {
+            (sib_pos + delta as usize).min(sibling_indices.len().saturating_sub(1))
+        };
+        if target_sib_pos == sib_pos {
+            return false;
+        }
+        let target_idx = sibling_indices[target_sib_pos];
+        self.bookmarks.swap(pos, target_idx);
+        true
+    }
+
+    pub fn rename_bookmark_folder(&mut self, old_name: &str, new_name: &str) -> usize {
+        let old_t = old_name.trim();
+        let new_t = new_name.trim();
+        if old_t.is_empty() || old_t == new_t {
+            return 0;
+        }
+        let mut count = 0usize;
+        for bm in &mut self.bookmarks {
+            if bm.folder == old_t {
+                bm.folder = new_t.to_string();
+                count += 1;
+            } else if let Some(rest) = bm.folder.strip_prefix(&format!("{old_t} / ")) {
+                bm.folder = if new_t.is_empty() {
+                    rest.to_string()
+                } else {
+                    format!("{new_t} / {rest}")
+                };
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn bookmark_folders(&self) -> Vec<String> {
+        let mut set = BTreeSet::new();
+        for bm in &self.bookmarks {
+            if !bm.folder.trim().is_empty() {
+                set.insert(bm.folder.trim().to_string());
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn clear_bookmarks(&mut self) {
+        self.bookmarks.clear();
+    }
+
     pub fn is_bookmarked(&self, url: &str) -> bool {
-        self.bookmarks.iter().any(|b| b.url == url)
+        let trimmed = url.trim();
+        self.bookmarks.iter().any(|b| b.url == trimmed)
+    }
+
+    pub fn export_bookmarks_html(&self) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        }
+        let mut out = String::from(
+            "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+             <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+             <TITLE>Rust Browser Yer İmleri</TITLE>\n\
+             <H1>Rust Browser Yer İmleri</H1>\n<DL><p>\n",
+        );
+        // Root (Yer İmleri Çubuğu)
+        out.push_str("  <DT><H3 PERSONAL_TOOLBAR_FOLDER=\"true\">Yer İmleri Çubuğu</H3>\n  <DL><p>\n");
+        for bm in self.bookmarks.iter().filter(|b| b.folder.is_empty()) {
+            out.push_str(&format!(
+                "    <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
+                esc(&bm.url),
+                bm.created_at,
+                esc(&bm.title)
+            ));
+        }
+        for folder in self.bookmark_folders() {
+            out.push_str(&format!("    <DT><H3>{}</H3>\n    <DL><p>\n", esc(&folder)));
+            for bm in self.bookmarks.iter().filter(|b| b.folder == folder) {
+                out.push_str(&format!(
+                    "      <DT><A HREF=\"{}\" ADD_DATE=\"{}\">{}</A>\n",
+                    esc(&bm.url),
+                    bm.created_at,
+                    esc(&bm.title)
+                ));
+            }
+            out.push_str("    </DL><p>\n");
+        }
+        out.push_str("  </DL><p>\n</DL><p>\n");
+        out
     }
 
     pub fn upsert_download(&mut self, item: DownloadItem) {

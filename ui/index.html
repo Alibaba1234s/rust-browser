@@ -24,10 +24,36 @@
     <header class="titlebar" id="titlebar">
       <div class="brand-cluster">
         <button class="brand-mark" id="btn-layout-quick" title="Sekme düzenini değiştir (Yatay / Dikey)">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="9"/>
-            <path d="M12 3a9 9 0 0 1 6.36 15.36"/>
-            <circle cx="12" cy="12" r="3"/>
+          <svg width="20" height="20" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+            <defs>
+              <clipPath id="rb-clip-top"><circle cx="32" cy="32" r="30"/></clipPath>
+              <linearGradient id="rb-orange-top" x1="22" y1="4" x2="58" y2="44" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FF600C"/>
+                <stop offset="100%" stop-color="#FF9E10"/>
+              </linearGradient>
+              <linearGradient id="rb-yellow-top" x1="56" y1="38" x2="10" y2="56" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFD624"/>
+                <stop offset="100%" stop-color="#FFB800"/>
+              </linearGradient>
+              <linearGradient id="rb-dark-top" x1="4" y1="14" x2="30" y2="50" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#22222B"/>
+                <stop offset="100%" stop-color="#111116"/>
+              </linearGradient>
+              <linearGradient id="rb-letter-top" x1="32" y1="20" x2="32" y2="44" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FFD624"/>
+                <stop offset="55%" stop-color="#FF9E10"/>
+                <stop offset="100%" stop-color="#FF600C"/>
+              </linearGradient>
+            </defs>
+            <g clip-path="url(#rb-clip-top)">
+              <path d="M32 32 L23.5 0 A32 32 0 0 1 62 46 Z" fill="url(#rb-orange-top)"/>
+              <path d="M32 32 L62 46 A32 32 0 0 1 5 51 Z" fill="url(#rb-yellow-top)"/>
+              <path d="M32 32 L5 51 A32 32 0 0 1 23.5 0 Z" fill="url(#rb-dark-top)"/>
+              <path d="M32 32 L23.5 0 M32 32 L62 46 M32 32 L5 51" stroke="#0B0B0F" stroke-opacity="0.45" stroke-width="1.4"/>
+            </g>
+            <circle cx="32" cy="32" r="18.8" fill="#121218" stroke="#09090D" stroke-width="1.4"/>
+            <circle cx="32" cy="32" r="16.2" fill="none" stroke="url(#rb-letter-top)" stroke-width="1.5" stroke-opacity="0.82"/>
+            <path d="M25.4 42.5V21.5h8.2c4.4 0 7.1 2.4 7.1 6.2 0 2.7-1.4 4.8-3.8 5.6l4.4 9.2h-4.7l-3.9-8.3h-3.1v8.3h-4.2zm4.2-11.8h3.7c2.1 0 3.3-1.1 3.3-2.9s-1.2-2.8-3.3-2.8h-3.7v5.7z" fill="url(#rb-letter-top)"/>
           </svg>
         </button>
         <span class="brand-title-vertical">Rust Browser</span>
@@ -123,9 +149,9 @@
         <button class="icon-btn" id="btn-extensions" title="Uzantılar">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg>
         </button>
-        <button class="ram-pill" id="btn-ram-pill" title="Canlı bellek kullanımı ve sekme uyutma">
+        <button class="ram-pill" id="btn-ram-pill" title="Bellek Tasarrufu">
           <span class="ram-dot"></span>
-          <span id="ram-text">0 MB</span>
+          <span id="ram-text">BT</span>
         </button>
         <button class="icon-btn" id="btn-menu" title="Rust Browser Menüsü">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="12" cy="19" r="1.75"/></svg>

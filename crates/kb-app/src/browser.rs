@@ -11,7 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use chrono::Utc;
 use kb_adblock::{normalize_host, AdblockEngine};
 use kb_core::{
-    is_internal_url, resolve_omnibox_input, select_tabs_to_sleep, Bookmark, BrowserSettings,
+    default_chrome_profile_dir, import_chrome_profile_into_store, is_internal_url,
+    resolve_omnibox_input, select_tabs_to_sleep, Bookmark, BookmarksBarMode, BrowserSettings,
     BrowserStore, DownloadItem, HistoryEntry, SessionTab, TabMeta, ThemeMode,
 };
 use kb_crx::{
@@ -66,10 +67,11 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, ShowWindow,
-    HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA,
-    SW_SHOWNORMAL, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, LoadImageW, RegisterClassW,
+    SendMessageW, SetWindowPos, ShowWindow, HWND_BOTTOM, HWND_TOP, ICON_BIG, ICON_SMALL,
+    IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, WINDOW_EX_STYLE,
+    WM_SETICON, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 use windows_core::{w, Interface, BOOL, HSTRING, PCWSTR, PWSTR};
 
@@ -291,6 +293,7 @@ struct StatePayload<'a> {
     tabs: Vec<TabUiSnapshot>,
     settings: &'a BrowserSettings,
     bookmarks: &'a [Bookmark],
+    bookmark_folders: Vec<String>,
     history: Vec<HistoryEntry>,
     downloads: &'a [DownloadItem],
     extensions: Vec<ExtensionUiItem>,
@@ -316,6 +319,9 @@ enum ChromeCommand {
         direction: String,
     },
     OpenIncognitoWindow,
+    OpenUrlInIncognito {
+        url: String,
+    },
     LayoutRect {
         x: f64,
         y: f64,
@@ -387,9 +393,35 @@ enum ChromeCommand {
         url: Option<String>,
         title: Option<String>,
     },
+    AddBookmark {
+        url: String,
+        title: String,
+        #[serde(default)]
+        folder: String,
+    },
+    UpdateBookmark {
+        id: String,
+        title: String,
+        url: String,
+        #[serde(default)]
+        folder: String,
+    },
     DeleteBookmark {
         id: String,
     },
+    MoveBookmark {
+        id: String,
+        delta: i32,
+    },
+    RenameBookmarkFolder {
+        #[serde(rename = "oldName")]
+        old_name: String,
+        #[serde(rename = "newName")]
+        new_name: String,
+    },
+    ClearBookmarks,
+    ImportChromeData,
+    ExportBookmarksHtml,
     ClearHistory,
     OpenDownload {
         path: String,
@@ -488,10 +520,27 @@ impl BrowserHost {
         let _ = std::fs::create_dir_all(&wv2_data_dir);
 
         let mut store = BrowserStore::load_or_default(&data_dir);
+        if !store.settings.show_bookmarks_bar
+            && store.settings.bookmarks_bar_mode == BookmarksBarMode::Always
+        {
+            store.settings.bookmarks_bar_mode = BookmarksBarMode::Hidden;
+        } else {
+            store.settings.show_bookmarks_bar =
+                store.settings.bookmarks_bar_mode != BookmarksBarMode::Hidden;
+        }
         if incognito {
             store.history.clear();
             store.downloads.clear();
             store.session_tabs.clear();
+        } else if store.bookmarks.is_empty() && store.history.is_empty() {
+            if let Some(chrome_dir) = default_chrome_profile_dir() {
+                if let Ok(summary) = import_chrome_profile_into_store(&chrome_dir, &mut store) {
+                    if summary.bookmarks_added + summary.history_added + summary.downloads_added > 0
+                    {
+                        let _ = store.save();
+                    }
+                }
+            }
         }
         apply_window_theme(hwnd, store.settings.theme);
 
@@ -511,8 +560,13 @@ impl BrowserHost {
 
         let env = create_shared_environment(&wv2_data_dir)?;
         let shell_nav_armed = Rc::new(Cell::new(false));
-        let (shell_controller, shell_webview) =
-            create_shell_webview(&env, shell_host_hwnd, &proxy, shell_nav_armed.clone())?;
+        let (shell_controller, shell_webview) = create_shell_webview(
+            &env,
+            shell_host_hwnd,
+            &proxy,
+            shell_nav_armed.clone(),
+            store.settings.theme,
+        )?;
 
         let profile7 = shell_webview
             .cast::<ICoreWebView2_13>()
@@ -1115,22 +1169,9 @@ impl BrowserHost {
             return;
         };
 
-        // Dark background before page paints to prevent white flash.
+        // Theme-matched background before page paints to prevent white flash.
         if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
-            let bg = match self.store.settings.theme {
-                ThemeMode::Dark => COREWEBVIEW2_COLOR {
-                    A: 255,
-                    R: 14,
-                    G: 16,
-                    B: 20,
-                },
-                ThemeMode::Light => COREWEBVIEW2_COLOR {
-                    A: 255,
-                    R: 255,
-                    G: 255,
-                    B: 255,
-                },
-            };
+            let bg = theme_bg_color(self.store.settings.theme, false);
             unsafe {
                 let _ = ctrl2.SetDefaultBackgroundColor(bg);
             }
@@ -2223,11 +2264,18 @@ impl BrowserHost {
                 self.send_ui_action("openFind");
             }
             ShortcutAction::ToggleBookmarksBar => {
-                self.store.settings.show_bookmarks_bar = !self.store.settings.show_bookmarks_bar;
+                let next_mode = if self.store.settings.bookmarks_bar_mode == BookmarksBarMode::Hidden
+                {
+                    BookmarksBarMode::Always
+                } else {
+                    BookmarksBarMode::Hidden
+                };
+                self.store.settings.bookmarks_bar_mode = next_mode;
+                self.store.settings.show_bookmarks_bar = next_mode != BookmarksBarMode::Hidden;
                 self.save_store();
                 self.push_state();
             }
-            ShortcutAction::OpenIncognito => spawn_incognito_window(),
+            ShortcutAction::OpenIncognito => spawn_incognito_window(None),
             ShortcutAction::NextTab => self.cycle_tab(1),
             ShortcutAction::PrevTab => self.cycle_tab(-1),
             ShortcutAction::SwitchTabIndex(idx) => {
@@ -2286,7 +2334,14 @@ impl BrowserHost {
                 }
             }
             ChromeCommand::OpenIncognitoWindow => {
-                spawn_incognito_window();
+                spawn_incognito_window(None);
+            }
+            ChromeCommand::OpenUrlInIncognito { url } => {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() && !trimmed.starts_with('-') {
+                    let resolved = resolve_omnibox_input(trimmed, self.store.settings.search_engine);
+                    spawn_incognito_window(Some(&resolved));
+                }
             }
             ChromeCommand::LayoutRect {
                 x,
@@ -2462,8 +2517,10 @@ impl BrowserHost {
                 self.save_store();
                 self.push_state();
             }
-            ChromeCommand::UpdateSettings { settings } => {
-                let theme_changed = self.store.settings.theme != settings.theme;
+            ChromeCommand::UpdateSettings { mut settings } => {
+                let prev = &self.store.settings;
+                sync_bookmarks_bar_settings(prev, &mut settings);
+                let theme_changed = prev.theme != settings.theme;
                 self.store.settings = settings;
                 self.sync_adblock_engine();
                 if theme_changed {
@@ -2476,10 +2533,72 @@ impl BrowserHost {
             ChromeCommand::ToggleBookmark { url, title } => {
                 self.toggle_bookmark_for_active(url, title);
             }
+            ChromeCommand::AddBookmark { url, title, folder } => {
+                let trimmed_url = url.trim();
+                if trimmed_url.is_empty() {
+                    self.send_toast("Geçerli bir URL girin", "error");
+                } else {
+                    let resolved = if trimmed_url.contains("://") {
+                        trimmed_url.to_string()
+                    } else {
+                        format!("https://{trimmed_url}")
+                    };
+                    let _ = self.store.add_bookmark(&resolved, &title, &folder);
+                    self.save_store();
+                    self.send_toast("Yer imi eklendi", "success");
+                    self.push_state();
+                }
+            }
+            ChromeCommand::UpdateBookmark {
+                id,
+                title,
+                url,
+                folder,
+            } => {
+                let clean_url = url.trim();
+                let resolved = if clean_url.is_empty() || clean_url.contains("://") {
+                    clean_url.to_string()
+                } else {
+                    format!("https://{clean_url}")
+                };
+                if self.store.update_bookmark(&id, &title, &resolved, &folder) {
+                    self.save_store();
+                    self.send_toast("Yer imi güncellendi", "success");
+                    self.push_state();
+                }
+            }
             ChromeCommand::DeleteBookmark { id } => {
-                self.store.bookmarks.retain(|b| b.id != id);
+                if self.store.delete_bookmark(&id) {
+                    self.save_store();
+                    self.send_toast("Yer imi silindi", "info");
+                    self.push_state();
+                }
+            }
+            ChromeCommand::MoveBookmark { id, delta } => {
+                if self.store.move_bookmark(&id, delta) {
+                    self.save_store();
+                    self.push_state();
+                }
+            }
+            ChromeCommand::RenameBookmarkFolder { old_name, new_name } => {
+                let moved = self.store.rename_bookmark_folder(&old_name, &new_name);
+                if moved > 0 {
+                    self.save_store();
+                    self.send_toast("Klasör yeniden adlandırıldı", "success");
+                    self.push_state();
+                }
+            }
+            ChromeCommand::ClearBookmarks => {
+                self.store.clear_bookmarks();
                 self.save_store();
+                self.send_toast("Tüm yer imleri silindi", "info");
                 self.push_state();
+            }
+            ChromeCommand::ImportChromeData => {
+                self.import_chrome_data();
+            }
+            ChromeCommand::ExportBookmarksHtml => {
+                self.export_bookmarks_html();
             }
             ChromeCommand::ClearHistory => {
                 self.store.clear_history();
@@ -2854,24 +2973,91 @@ impl BrowserHost {
         }
     }
 
-    fn apply_controller_background_theme(&self) {
-        let bg = match self.store.settings.theme {
-            ThemeMode::Dark => COREWEBVIEW2_COLOR {
-                A: 255,
-                R: 14,
-                G: 16,
-                B: 20,
-            },
-            ThemeMode::Light => COREWEBVIEW2_COLOR {
-                A: 255,
-                R: 230,
-                G: 233,
-                B: 239,
-            },
+    fn import_chrome_data(&mut self) {
+        if self.incognito {
+            self.send_toast("Gizli pencerede Chrome verileri aktarılamaz", "info");
+            return;
+        }
+        let Some(profile_dir) = default_chrome_profile_dir() else {
+            self.send_toast("Google Chrome profili bulunamadı", "info");
+            return;
         };
+        match import_chrome_profile_into_store(&profile_dir, &mut self.store) {
+            Ok(summary) => {
+                self.save_store();
+                self.push_state();
+                let total =
+                    summary.bookmarks_added + summary.history_added + summary.downloads_added;
+                if total == 0 {
+                    self.send_toast("Chrome verileri zaten güncel (yeni kayıt yok)", "info");
+                } else {
+                    self.send_toast(
+                        &format!(
+                            "Chrome'dan aktarıldı: {} yer imi, {} geçmiş, {} indirme",
+                            summary.bookmarks_added,
+                            summary.history_added,
+                            summary.downloads_added
+                        ),
+                        "success",
+                    );
+                }
+            }
+            Err(err) => {
+                self.send_toast(&format!("Chrome aktarımı başarısız: {err}"), "error");
+            }
+        }
+    }
+
+    fn export_bookmarks_html(&mut self) {
+        let html = self.store.export_bookmarks_html();
+        let target_dir = dirs::download_dir().unwrap_or_else(|| self.data_dir.clone());
+        let _ = std::fs::create_dir_all(&target_dir);
+        let target_path = target_dir.join("RustBrowser_YerImleri.html");
+        match std::fs::write(&target_path, html.as_bytes()) {
+            Ok(()) => {
+                let bytes = html.len() as u64;
+                let seq = DOWNLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+                let item = DownloadItem {
+                    id: format!("dl-export-{}-{seq}", Utc::now().timestamp_millis()),
+                    filename: "RustBrowser_YerImleri.html".to_string(),
+                    url: "rust://bookmarks".to_string(),
+                    save_path: target_path.display().to_string(),
+                    received_bytes: bytes,
+                    total_bytes: bytes,
+                    state: "completed".to_string(),
+                    started_at: Utc::now().timestamp(),
+                };
+                if !self.incognito {
+                    self.store.upsert_download(item);
+                    self.save_store();
+                }
+                self.push_state();
+                self.send_toast(
+                    &format!("Yer imleri dışa aktarıldı: {}", target_path.display()),
+                    "success",
+                );
+            }
+            Err(err) => {
+                self.send_toast(&format!("Yer imleri dışa aktarılamadı: {err}"), "error");
+            }
+        }
+    }
+
+    fn apply_controller_background_theme(&self) {
+        let shell_bg = theme_bg_color(self.store.settings.theme, true);
         if let Ok(ctrl2) = self.shell_controller.cast::<ICoreWebView2Controller2>() {
             unsafe {
-                let _ = ctrl2.SetDefaultBackgroundColor(bg);
+                let _ = ctrl2.SetDefaultBackgroundColor(shell_bg);
+            }
+        }
+        let tab_bg = theme_bg_color(self.store.settings.theme, false);
+        for tab in &self.tabs {
+            if let Some(ctrl) = tab.controller.as_ref() {
+                if let Ok(ctrl2) = ctrl.cast::<ICoreWebView2Controller2>() {
+                    unsafe {
+                        let _ = ctrl2.SetDefaultBackgroundColor(tab_bg);
+                    }
+                }
             }
         }
     }
@@ -3050,6 +3236,8 @@ impl BrowserHost {
         let history_slice: Vec<HistoryEntry> =
             self.store.history.iter().take(300).cloned().collect();
 
+        let bookmark_folders = self.store.bookmark_folders();
+
         let payload = StatePayload {
             kind: "state",
             incognito: self.incognito,
@@ -3058,6 +3246,7 @@ impl BrowserHost {
             tabs: tabs_snap,
             settings: &self.store.settings,
             bookmarks: &self.store.bookmarks,
+            bookmark_folders,
             history: history_slice,
             downloads: &self.store.downloads,
             extensions: self.loaded_extensions.clone(),
@@ -3115,6 +3304,7 @@ fn create_shell_webview(
     hwnd: HWND,
     proxy: &EventLoopProxy<UserEvent>,
     shell_nav_armed: Rc<Cell<bool>>,
+    theme: ThemeMode,
 ) -> Result<(ICoreWebView2Controller, ICoreWebView2), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let handler =
@@ -3140,12 +3330,7 @@ fn create_shell_webview(
 
     if let Ok(ctrl2) = controller.cast::<ICoreWebView2Controller2>() {
         unsafe {
-            let _ = ctrl2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                A: 255,
-                R: 14,
-                G: 16,
-                B: 20,
-            });
+            let _ = ctrl2.SetDefaultBackgroundColor(theme_bg_color(theme, true));
         }
     }
 
@@ -3366,9 +3551,17 @@ fn parse_resize_direction(dir: &str) -> Option<ResizeDirection> {
     }
 }
 
-fn spawn_incognito_window() {
+fn spawn_incognito_window(initial_url: Option<&str>) {
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg("--incognito").spawn();
+        let mut cmd = Command::new(exe);
+        cmd.arg("--incognito");
+        if let Some(url) = initial_url {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('-') {
+                cmd.arg(trimmed);
+            }
+        }
+        let _ = cmd.spawn();
     }
 }
 
@@ -3432,9 +3625,114 @@ fn pick_folder_dialog(hwnd: HWND) -> Option<PathBuf> {
     }
 }
 
+fn sync_bookmarks_bar_settings(prev: &BrowserSettings, next: &mut BrowserSettings) {
+    if next.bookmarks_bar_mode != prev.bookmarks_bar_mode {
+        next.show_bookmarks_bar = next.bookmarks_bar_mode != BookmarksBarMode::Hidden;
+    } else if next.show_bookmarks_bar != prev.show_bookmarks_bar {
+        next.bookmarks_bar_mode = if next.show_bookmarks_bar {
+            BookmarksBarMode::Always
+        } else {
+            BookmarksBarMode::Hidden
+        };
+    } else {
+        next.show_bookmarks_bar = next.bookmarks_bar_mode != BookmarksBarMode::Hidden;
+    }
+}
+
+fn theme_bg_color(theme: ThemeMode, is_shell: bool) -> COREWEBVIEW2_COLOR {
+    match theme {
+        ThemeMode::Dark => COREWEBVIEW2_COLOR {
+            A: 255,
+            R: 7,
+            G: 7,
+            B: 9,
+        },
+        ThemeMode::Purple => COREWEBVIEW2_COLOR {
+            A: 255,
+            R: 11,
+            G: 7,
+            B: 20,
+        },
+        ThemeMode::Light => {
+            if is_shell {
+                COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: 230,
+                    G: 233,
+                    B: 239,
+                }
+            } else {
+                COREWEBVIEW2_COLOR {
+                    A: 255,
+                    R: 255,
+                    G: 255,
+                    B: 255,
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_window_icon(hwnd: HWND) {
+    unsafe {
+        let Ok(hmodule) = GetModuleHandleW(None) else {
+            return;
+        };
+        let hinst = HINSTANCE::from(hmodule);
+        let big_w = GetSystemMetrics(SM_CXICON);
+        let big_h = GetSystemMetrics(SM_CYICON);
+        let small_w = GetSystemMetrics(SM_CXSMICON);
+        let small_h = GetSystemMetrics(SM_CYSMICON);
+
+        // tauri-winres embeds the primary icon at resource ID 32512 (IDI_APPLICATION); fall back to 1.
+        for res_id in [32512usize, 1usize] {
+            let name = PCWSTR(res_id as *const u16);
+            let big = LoadImageW(
+                Some(hinst),
+                name,
+                IMAGE_ICON,
+                big_w,
+                big_h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            let small = LoadImageW(
+                Some(hinst),
+                name,
+                IMAGE_ICON,
+                small_w,
+                small_h,
+                LR_DEFAULTCOLOR | LR_SHARED,
+            );
+            if let Ok(handle) = big {
+                if !handle.is_invalid() {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_BIG as usize)),
+                        Some(LPARAM(handle.0 as isize)),
+                    );
+                }
+            }
+            if let Ok(handle) = small {
+                if !handle.is_invalid() {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_SMALL as usize)),
+                        Some(LPARAM(handle.0 as isize)),
+                    );
+                }
+            }
+            if big.is_ok() || small.is_ok() {
+                break;
+            }
+        }
+    }
+}
+
 pub fn apply_window_theme(hwnd: HWND, theme: ThemeMode) {
     let dark_val: i32 = match theme {
-        ThemeMode::Dark => 1,
+        ThemeMode::Dark | ThemeMode::Purple => 1,
         ThemeMode::Light => 0,
     };
     let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
@@ -3723,5 +4021,71 @@ mod tests {
         let loaded = load_extension_path_map(&dir);
         assert_eq!(loaded, map);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_background_colors_and_bookmarks_bar_sync() {
+        let dark = theme_bg_color(ThemeMode::Dark, true);
+        assert_eq!((dark.R, dark.G, dark.B), (7, 7, 9));
+        let purple = theme_bg_color(ThemeMode::Purple, false);
+        assert_eq!((purple.R, purple.G, purple.B), (11, 7, 20));
+        let light_tab = theme_bg_color(ThemeMode::Light, false);
+        assert_eq!((light_tab.R, light_tab.G, light_tab.B), (255, 255, 255));
+
+        let prev = BrowserSettings::default();
+        let mut next = prev.clone();
+        next.bookmarks_bar_mode = BookmarksBarMode::Hidden;
+        sync_bookmarks_bar_settings(&prev, &mut next);
+        assert!(!next.show_bookmarks_bar);
+
+        let mut next2 = prev.clone();
+        next2.show_bookmarks_bar = false;
+        sync_bookmarks_bar_settings(&prev, &mut next2);
+        assert_eq!(next2.bookmarks_bar_mode, BookmarksBarMode::Hidden);
+
+        let mut next3 = prev.clone();
+        next3.bookmarks_bar_mode = BookmarksBarMode::NewTabOnly;
+        sync_bookmarks_bar_settings(&prev, &mut next3);
+        assert!(next3.show_bookmarks_bar);
+    }
+
+    #[test]
+    fn deserializes_new_bookmark_and_chrome_import_commands() {
+        let c1: ChromeCommand = serde_json::from_str(
+            r#"{"type":"addBookmark","url":"https://rust-lang.org","title":"Rust","folder":"Dev"}"#,
+        )
+        .unwrap();
+        assert!(matches!(c1, ChromeCommand::AddBookmark { .. }));
+
+        let c2: ChromeCommand = serde_json::from_str(
+            r#"{"type":"updateBookmark","id":"bm-1","title":"Rust","url":"https://rust-lang.org","folder":""}"#,
+        )
+        .unwrap();
+        assert!(matches!(c2, ChromeCommand::UpdateBookmark { .. }));
+
+        let c3: ChromeCommand =
+            serde_json::from_str(r#"{"type":"moveBookmark","id":"bm-1","delta":-1}"#).unwrap();
+        assert!(matches!(c3, ChromeCommand::MoveBookmark { delta: -1, .. }));
+
+        let c4: ChromeCommand = serde_json::from_str(
+            r#"{"type":"renameBookmarkFolder","oldName":"Eski","newName":"Yeni"}"#,
+        )
+        .unwrap();
+        assert!(matches!(c4, ChromeCommand::RenameBookmarkFolder { .. }));
+
+        let c5: ChromeCommand = serde_json::from_str(r#"{"type":"importChromeData"}"#).unwrap();
+        assert!(matches!(c5, ChromeCommand::ImportChromeData));
+
+        let c6: ChromeCommand = serde_json::from_str(r#"{"type":"exportBookmarksHtml"}"#).unwrap();
+        assert!(matches!(c6, ChromeCommand::ExportBookmarksHtml));
+
+        let c7: ChromeCommand = serde_json::from_str(r#"{"type":"clearBookmarks"}"#).unwrap();
+        assert!(matches!(c7, ChromeCommand::ClearBookmarks));
+
+        let c8: ChromeCommand = serde_json::from_str(
+            r#"{"type":"openUrlInIncognito","url":"https://example.com"}"#,
+        )
+        .unwrap();
+        assert!(matches!(c8, ChromeCommand::OpenUrlInIncognito { .. }));
     }
 }

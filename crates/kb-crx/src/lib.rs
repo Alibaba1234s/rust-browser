@@ -1,13 +1,17 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use url::Url;
 use zip::ZipArchive;
 
 const CHROME_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.117 Safari/537.36";
 const MAX_CRX_DOWNLOAD_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
+
+static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -100,9 +104,7 @@ fn validate_zip_entry_path(
     let rel_path = enclosed.ok_or_else(|| format!("Unsafe ZIP entry path: {raw_name}"))?;
     for comp in rel_path.components() {
         if !matches!(comp, Component::Normal(_)) {
-            return Err(format!(
-                "Unsafe path component in ZIP entry: {raw_name}"
-            ));
+            return Err(format!("Unsafe path component in ZIP entry: {raw_name}"));
         }
     }
 
@@ -155,19 +157,102 @@ struct ValidatedZipEntry {
     is_dir: bool,
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl TempDirGuard {
+    fn new_sibling(dest_dir: &Path, label: &str) -> Result<Self, String> {
+        let parent = dest_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create parent directory {}: {e}",
+                parent.display()
+            )
+        })?;
+
+        let pid = std::process::id();
+        loop {
+            let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".kb_crx_{label}_{pid}_{seq}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path: candidate,
+                        active: true,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to create staging directory {}: {err}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    fn reserve_sibling_path(dest_dir: &Path, label: &str) -> PathBuf {
+        let parent = dest_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let pid = std::process::id();
+        loop {
+            let seq = STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".kb_crx_{label}_{pid}_{seq}"));
+            if !candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 /// Validates and unpacks CRX2/CRX3 bytes into `dest_dir`, then parses `manifest.json`.
 pub fn extract_crx_bytes(
     crx_bytes: &[u8],
     dest_dir: &Path,
     ext_id: &str,
 ) -> Result<InstalledExtension, String> {
+    extract_crx_bytes_with_limit(crx_bytes, dest_dir, ext_id, MAX_EXTRACTED_BYTES)
+}
+
+/// Validates and unpacks CRX2/CRX3 bytes into `dest_dir` with an explicit total decompressed byte cap.
+pub fn extract_crx_bytes_with_limit(
+    crx_bytes: &[u8],
+    dest_dir: &Path,
+    ext_id: &str,
+    max_extracted_bytes: u64,
+) -> Result<InstalledExtension, String> {
     let zip_start = parse_crx_zip_offset(crx_bytes)?;
     let zip_slice = &crx_bytes[zip_start..];
     let mut archive = ZipArchive::new(Cursor::new(zip_slice))
         .map_err(|e| format!("Invalid CRX ZIP payload: {e}"))?;
 
-    // Pass 1: strictly validate every archive entry before creating any file on disk.
+    // Pass 1: strictly validate every archive entry and declared sizes before writing anything.
     let mut entries = Vec::with_capacity(archive.len());
+    let mut declared_total: u64 = 0;
     for i in 0..archive.len() {
         let file = archive
             .by_index(i)
@@ -177,6 +262,14 @@ pub fn extract_crx_bytes(
         if rel_path.as_os_str().is_empty() && !file.is_dir() {
             return Err("ZIP contains non-directory entry with empty path".to_string());
         }
+        declared_total = declared_total
+            .checked_add(file.size())
+            .ok_or_else(|| "CRX archive declared size overflow".to_string())?;
+        if declared_total > max_extracted_bytes {
+            return Err(format!(
+                "CRX archive exceeds maximum extracted size limit ({max_extracted_bytes} bytes)"
+            ));
+        }
         entries.push(ValidatedZipEntry {
             index: i,
             rel_path,
@@ -184,21 +277,47 @@ pub fn extract_crx_bytes(
         });
     }
 
-    let dest_existed = dest_dir.exists();
-    if let Err(err) = extract_validated_entries(&mut archive, &entries, dest_dir) {
-        if !dest_existed {
-            let _ = fs::remove_dir_all(dest_dir);
-        }
-        return Err(err);
+    // Extract and validate manifest inside a sibling staging directory first so any failure
+    // leaves an existing `dest_dir` completely untouched.
+    let mut staging = TempDirGuard::new_sibling(dest_dir, "staging")?;
+    extract_validated_entries(&mut archive, &entries, staging.path(), max_extracted_bytes)?;
+    let mut ext = read_extension_manifest(staging.path(), ext_id)?;
+
+    swap_staging_into_dest(staging.path(), dest_dir)?;
+    staging.disarm();
+    ext.path = dest_dir.to_path_buf();
+    Ok(ext)
+}
+
+fn swap_staging_into_dest(staging_dir: &Path, dest_dir: &Path) -> Result<(), String> {
+    if !dest_dir.exists() {
+        return fs::rename(staging_dir, dest_dir).map_err(|e| {
+            format!(
+                "Failed to move staged extension into {}: {e}",
+                dest_dir.display()
+            )
+        });
     }
 
-    match read_extension_manifest(dest_dir, ext_id) {
-        Ok(ext) => Ok(ext),
+    let backup_dir = TempDirGuard::reserve_sibling_path(dest_dir, "backup");
+    fs::rename(dest_dir, &backup_dir).map_err(|e| {
+        format!(
+            "Failed to stage replacement for existing directory {}: {e}",
+            dest_dir.display()
+        )
+    })?;
+
+    match fs::rename(staging_dir, dest_dir) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&backup_dir);
+            Ok(())
+        }
         Err(err) => {
-            if !dest_existed {
-                let _ = fs::remove_dir_all(dest_dir);
-            }
-            Err(err)
+            let _ = fs::rename(&backup_dir, dest_dir);
+            Err(format!(
+                "Failed to activate staged extension at {}: {err}",
+                dest_dir.display()
+            ))
         }
     }
 }
@@ -207,9 +326,9 @@ fn extract_validated_entries(
     archive: &mut ZipArchive<Cursor<&[u8]>>,
     entries: &[ValidatedZipEntry],
     dest_dir: &Path,
+    max_extracted_bytes: u64,
 ) -> Result<(), String> {
-    fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("Failed to create extension directory {}: {e}", dest_dir.display()))?;
+    let mut total_written: u64 = 0;
 
     for entry in entries {
         if entry.rel_path.as_os_str().is_empty() {
@@ -236,13 +355,25 @@ fn extract_validated_entries(
             })?;
         }
 
-        let mut file = archive
+        let file = archive
             .by_index(entry.index)
             .map_err(|e| format!("Failed to open ZIP entry {}: {e}", entry.index))?;
-        let mut outfile = fs::File::create(&outpath)
-            .map_err(|e| format!("Failed to create file {}: {e}", outpath.display()))?;
-        io::copy(&mut file, &mut outfile)
-            .map_err(|e| format!("Failed to extract file {}: {e}", outpath.display()))?;
+        let remaining = max_extracted_bytes.saturating_sub(total_written);
+        let mut limited = file.take(remaining.saturating_add(1));
+
+        let copied = {
+            let mut outfile = fs::File::create(&outpath)
+                .map_err(|e| format!("Failed to create file {}: {e}", outpath.display()))?;
+            io::copy(&mut limited, &mut outfile)
+                .map_err(|e| format!("Failed to extract file {}: {e}", outpath.display()))?
+        };
+
+        if copied > remaining {
+            return Err(format!(
+                "CRX archive exceeds maximum extracted size limit ({max_extracted_bytes} bytes)"
+            ));
+        }
+        total_written += copied;
     }
 
     Ok(())
@@ -280,13 +411,29 @@ pub fn download_and_unpack_cws(
     extract_crx_bytes(&crx_bytes, &dest_dir, ext_id)
 }
 
+fn is_safe_locale_name(loc: &str) -> bool {
+    if loc.is_empty()
+        || loc == "."
+        || loc == ".."
+        || loc.contains([':', '/', '\\', '\0'])
+        || !loc
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+
+    let mut comps = Path::new(loc).components();
+    matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none()
+}
+
 fn load_locale_messages(
     dir: &Path,
     default_locale: Option<&str>,
 ) -> Option<serde_json::Map<String, serde_json::Value>> {
     let mut locales = Vec::new();
     if let Some(loc) = default_locale {
-        if !loc.is_empty() && !loc.contains(['/', '\\']) && !loc.contains("..") {
+        if is_safe_locale_name(loc) {
             locales.push(loc);
         }
     }

@@ -1,6 +1,6 @@
 use kb_crx::{
-    crx_download_url, download_and_unpack_cws, extract_crx_bytes, extract_cws_extension_id,
-    read_extension_manifest, scan_installed_extensions,
+    crx_download_url, download_and_unpack_cws, extract_crx_bytes, extract_crx_bytes_with_limit,
+    extract_cws_extension_id, read_extension_manifest, scan_installed_extensions,
 };
 use std::fs;
 use std::io::{Cursor, Write};
@@ -301,4 +301,148 @@ fn scans_installed_extensions_and_validates_download_id() {
 
     // Invalid ID rejected before any network request
     assert!(download_and_unpack_cws("invalid-id", tmp.path()).is_err());
+}
+
+#[test]
+fn rejects_zip_bomb_exceeding_decompression_cap_and_cleans_up() {
+    let tmp = TempDir::new("zip_bomb_cap");
+    let ext_id = "cccccccccccccccccccccccccccccccc";
+    let dest_dir = tmp.path().join(ext_id);
+
+    let manifest = br#"{"name":"Bomb","version":"1.0.0"}"#;
+    let big_payload = vec![b'A'; 4096];
+    let zip_bytes = build_zip(&[
+        ("manifest.json", manifest),
+        ("payload.bin", &big_payload),
+    ]);
+    let crx = build_crx3(b"hdr", &zip_bytes);
+
+    let res = extract_crx_bytes_with_limit(&crx, &dest_dir, ext_id, 512);
+    assert!(res.is_err(), "expected decompression cap error");
+    assert!(!dest_dir.exists(), "dest_dir must not be created on cap failure");
+
+    // Multi-file cumulative cap: 400 + 400 > 600
+    let part = vec![b'B'; 400];
+    let multi_zip = build_zip(&[
+        ("manifest.json", manifest),
+        ("part1.bin", &part),
+        ("part2.bin", &part),
+    ]);
+    let multi_crx = build_crx3(b"hdr", &multi_zip);
+    assert!(extract_crx_bytes_with_limit(&multi_crx, &dest_dir, ext_id, 600).is_err());
+
+    let leftovers: Vec<_> = fs::read_dir(tmp.path())
+        .expect("read tmp")
+        .flatten()
+        .collect();
+    assert!(leftovers.is_empty(), "no staging directories should remain");
+}
+
+#[test]
+fn rejects_unsafe_default_locale_paths_and_drive_prefixes() {
+    let tmp = TempDir::new("locale_safety");
+    let ext_id = "dddddddddddddddddddddddddddddddd";
+
+    let outside_dir = tmp.path().join("outside");
+    fs::create_dir_all(&outside_dir).expect("create outside");
+    fs::write(
+        outside_dir.join("messages.json"),
+        br#"{"secret":{"message":"ESCAPED"}}"#,
+    )
+    .expect("write outside messages");
+
+    for bad_locale in ["C:", "D:foo", "../outside", "..\\outside", "en/../../outside", "en:fr"] {
+        let ext_dir = tmp.path().join("ext_bad");
+        let _ = fs::remove_dir_all(&ext_dir);
+        fs::create_dir_all(&ext_dir).expect("create ext_bad");
+        let manifest = format!(
+            r#"{{"name":"__MSG_secret__","version":"1.0","default_locale":"{}"}}"#,
+            bad_locale.replace('\\', "\\\\")
+        );
+        fs::write(ext_dir.join("manifest.json"), manifest).expect("write manifest");
+
+        let parsed = read_extension_manifest(&ext_dir, ext_id).expect("read manifest");
+        assert_eq!(
+            parsed.name, ext_id,
+            "unsafe default_locale {bad_locale:?} must not resolve external messages"
+        );
+    }
+
+    // Valid default_locale still resolves cleanly
+    let valid_dir = tmp.path().join("ext_fr");
+    fs::create_dir_all(valid_dir.join("_locales/fr")).expect("create fr locale");
+    fs::write(
+        valid_dir.join("_locales/fr/messages.json"),
+        br#"{"appName":{"message":"Nom Francais"}}"#,
+    )
+    .expect("write fr messages");
+    fs::write(
+        valid_dir.join("manifest.json"),
+        br#"{"name":"__MSG_appName__","version":"1.0","default_locale":"fr"}"#,
+    )
+    .expect("write fr manifest");
+    let fr_ext = read_extension_manifest(&valid_dir, ext_id).expect("read fr manifest");
+    assert_eq!(fr_ext.name, "Nom Francais");
+}
+
+#[test]
+fn preserves_existing_dest_dir_on_failed_update_and_replaces_cleanly_on_success() {
+    let tmp = TempDir::new("atomic_staging");
+    let ext_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let dest_dir = tmp.path().join(ext_id);
+
+    fs::create_dir_all(&dest_dir).expect("create existing dest_dir");
+    fs::write(
+        dest_dir.join("manifest.json"),
+        br#"{"name":"Old Name","version":"1.0.0","description":"Old"}"#,
+    )
+    .expect("write old manifest");
+    fs::write(dest_dir.join("old_only.txt"), b"keep-me").expect("write old_only");
+
+    // 1. Failed update (missing manifest.json) must preserve existing dest_dir untouched
+    let bad_zip = build_zip(&[("background.js", b"console.log(1);")]);
+    let bad_crx = build_crx3(b"hdr", &bad_zip);
+    assert!(extract_crx_bytes(&bad_crx, &dest_dir, ext_id).is_err());
+
+    // 2. Failed update (exceeds size limit) must preserve existing dest_dir untouched
+    let over_zip = build_zip(&[
+        ("manifest.json", br#"{"name":"Too Big","version":"2.0"}"#),
+        ("big.bin", &vec![b'X'; 2048]),
+    ]);
+    let over_crx = build_crx3(b"hdr", &over_zip);
+    assert!(extract_crx_bytes_with_limit(&over_crx, &dest_dir, ext_id, 512).is_err());
+
+    let preserved = read_extension_manifest(&dest_dir, ext_id).expect("read preserved");
+    assert_eq!(preserved.name, "Old Name");
+    assert_eq!(preserved.version, "1.0.0");
+    assert_eq!(
+        fs::read(dest_dir.join("old_only.txt")).expect("read old_only"),
+        b"keep-me"
+    );
+
+    // 3. Valid update atomically swaps new content and removes stale files
+    let good_zip = build_zip(&[
+        (
+            "manifest.json",
+            br#"{"name":"New Name","version":"2.0.0","description":"Updated"}"#,
+        ),
+        ("new_only.txt", b"fresh"),
+    ]);
+    let good_crx = build_crx3(b"hdr", &good_zip);
+    let updated = extract_crx_bytes(&good_crx, &dest_dir, ext_id).expect("update crx");
+    assert_eq!(updated.name, "New Name");
+    assert_eq!(updated.version, "2.0.0");
+    assert_eq!(updated.path, dest_dir);
+    assert!(!dest_dir.join("old_only.txt").exists());
+    assert_eq!(
+        fs::read(dest_dir.join("new_only.txt")).expect("read new_only"),
+        b"fresh"
+    );
+
+    let entries: Vec<_> = fs::read_dir(tmp.path())
+        .expect("read parent")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(entries.len(), 1, "only dest_dir should remain: {entries:?}");
 }

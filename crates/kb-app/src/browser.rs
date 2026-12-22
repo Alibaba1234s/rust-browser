@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -427,6 +427,7 @@ pub struct BrowserHost {
     env: ICoreWebView2Environment,
     shell_controller: ICoreWebView2Controller,
     shell_webview: ICoreWebView2,
+    shell_nav_armed: Rc<Cell<bool>>,
     profile7: Option<ICoreWebView2Profile7>,
     store: BrowserStore,
     adblock: Arc<RwLock<AdblockEngine>>,
@@ -509,8 +510,9 @@ impl BrowserHost {
             create_host_containers(hwnd, inner_size.width as i32, inner_size.height as i32)?;
 
         let env = create_shared_environment(&wv2_data_dir)?;
+        let shell_nav_armed = Rc::new(Cell::new(false));
         let (shell_controller, shell_webview) =
-            create_shell_webview(&env, shell_host_hwnd, &proxy)?;
+            create_shell_webview(&env, shell_host_hwnd, &proxy, shell_nav_armed.clone())?;
 
         let profile7 = shell_webview
             .cast::<ICoreWebView2_13>()
@@ -531,6 +533,7 @@ impl BrowserHost {
             env,
             shell_controller,
             shell_webview,
+            shell_nav_armed,
             profile7,
             store,
             adblock,
@@ -573,6 +576,7 @@ impl BrowserHost {
     fn load_shell_html(&self) {
         let html = build_chrome_html();
         let h = HSTRING::from(html);
+        self.shell_nav_armed.set(true);
         unsafe {
             let _ = self.shell_webview.NavigateToString(&h);
         }
@@ -3110,6 +3114,7 @@ fn create_shell_webview(
     env: &ICoreWebView2Environment,
     hwnd: HWND,
     proxy: &EventLoopProxy<UserEvent>,
+    shell_nav_armed: Rc<Cell<bool>>,
 ) -> Result<(ICoreWebView2Controller, ICoreWebView2), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let handler =
@@ -3153,7 +3158,8 @@ fn create_shell_webview(
         }
     }
 
-    // Lock down shell navigation: allow ONLY initial NavigateToString ("about:blank").
+    // Lock down shell navigation: allow ONLY our one-shot Rust-initiated NavigateToString load
+    // (WebView2 reports `data:text/html;charset=utf-8;base64,...` or `about:blank` for NavigateToString).
     let nav_handler = NavigationStartingEventHandler::create(Box::new(move |_, args| {
         if let Some(args) = args {
             let mut uri_pwstr = PWSTR::null();
@@ -3162,7 +3168,13 @@ fn create_shell_webview(
             } else {
                 String::new()
             };
-            if !is_allowed_shell_uri(&uri) {
+            let allowed = if shell_nav_armed.get() && is_allowed_shell_uri(&uri) {
+                shell_nav_armed.set(false);
+                true
+            } else {
+                false
+            };
+            if !allowed {
                 unsafe {
                     let _ = args.SetCancel(true);
                 }
@@ -3361,7 +3373,9 @@ fn spawn_incognito_window() {
 }
 
 fn is_allowed_shell_uri(uri: &str) -> bool {
-    uri.trim().eq_ignore_ascii_case("about:blank")
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "about:blank" || lower.starts_with("data:text/html")
 }
 
 fn find_registered_download_path<'a>(
@@ -3624,9 +3638,11 @@ mod tests {
     fn shell_uri_and_download_path_security_checks() {
         assert!(is_allowed_shell_uri("about:blank"));
         assert!(is_allowed_shell_uri("ABOUT:BLANK"));
+        assert!(is_allowed_shell_uri("data:text/html;charset=utf-8;base64,PGh0bWw+"));
         assert!(!is_allowed_shell_uri("https://evil.example"));
         assert!(!is_allowed_shell_uri("file:///C:/Windows/System32/cmd.exe"));
         assert!(!is_allowed_shell_uri("about:blank#payload"));
+        assert!(!is_allowed_shell_uri("data:text/javascript,alert(1)"));
         assert!(!is_allowed_shell_uri(""));
 
         let downloads = vec![DownloadItem {

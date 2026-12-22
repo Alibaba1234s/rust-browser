@@ -146,3 +146,44 @@ fn host_path_rules_and_builtin_rule_count() {
     assert!(generic.contains("adsbygoogle"));
     assert!(!generic.contains("ytp-skip-ad-button"));
 }
+
+#[test]
+fn cosmetic_script_guards_early_dom_and_restores_mute_state() {
+    let mut engine = AdblockEngine::new(true, &["www.allowed.example.com".to_string()], &[]);
+
+    // Whitelist normalized host matching works across www. and subdomain variants.
+    assert!(!engine.should_block(
+        "https://www.google-analytics.com/g/collect",
+        "https://sub.allowed.example.com/page",
+        false,
+    ));
+
+    // root guard must appear before __kbAdblockInstalled flag is set.
+    let yt_script = engine.cosmetic_script_for_host("youtube.com").unwrap();
+    let root_guard_idx = yt_script
+        .find("if(!root)return;")
+        .expect("missing root guard");
+    let flag_set_idx = yt_script
+        .find("window.__kbAdblockInstalled=true;")
+        .expect("missing installed flag assignment");
+    assert!(root_guard_idx < flag_set_idx);
+
+    // Mute restore handles ads that finish before finite duration is available,
+    // and playbackRate assignment is guarded with try/catch.
+    assert!(yt_script.contains("else if(accelerated||prevMuted!==null)"));
+    assert!(yt_script.contains("try{v.playbackRate=16;accelerated=true;}catch(_){}"));
+
+    // Same root guard applies to generic cosmetic scripts.
+    let generic = engine.cosmetic_script_for_host("example.com").unwrap();
+    assert!(
+        generic.find("if(!root)return;").unwrap()
+            < generic.find("window.__kbAdblockInstalled=true;").unwrap()
+    );
+
+    engine.set_site_whitelisted("allowed.example.com", false);
+    assert!(engine.should_block(
+        "https://www.google-analytics.com/g/collect",
+        "https://sub.allowed.example.com/page",
+        false,
+    ));
+}

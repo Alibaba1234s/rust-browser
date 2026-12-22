@@ -75,7 +75,7 @@ impl AdblockEngine {
         }
 
         if let Some(page_host) = normalize_host(page_url) {
-            if self.is_site_whitelisted(&page_host) {
+            if matches_domain_suffixes(&self.whitelist, &page_host) {
                 return false;
             }
         }
@@ -91,7 +91,7 @@ impl AdblockEngine {
         let Some(raw_req_host) = parsed_req.host_str() else {
             return false;
         };
-        let Some(req_host) = normalize_host(raw_req_host) else {
+        let Some(req_host) = normalize_host_str(raw_req_host) else {
             return false;
         };
 
@@ -122,11 +122,14 @@ impl AdblockEngine {
     /// Returns a lightweight cosmetic-filtering JS snippet for `host`,
     /// or `None` if adblocking is disabled or the host is whitelisted.
     pub fn cosmetic_script_for_host(&self, host: &str) -> Option<String> {
-        if !self.enabled || self.is_site_whitelisted(host) {
+        if !self.enabled {
             return None;
         }
 
         let norm_host = normalize_host(host)?;
+        if matches_domain_suffixes(&self.whitelist, &norm_host) {
+            return None;
+        }
         let is_youtube = norm_host == "youtube.com" || norm_host.ends_with(".youtube.com");
 
         if is_youtube {
@@ -151,8 +154,14 @@ pub fn normalize_host(raw: &str) -> Option<String> {
         Url::parse(&format!("http://{trimmed}")).ok()?
     };
 
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    let without_www = host.strip_prefix("www.").unwrap_or(&host);
+    normalize_host_str(parsed.host_str()?)
+}
+
+/// Normalizes an already-extracted host string by trimming, lowercasing,
+/// and stripping leading `www.` and trailing dots.
+fn normalize_host_str(host: &str) -> Option<String> {
+    let lower = host.trim().to_ascii_lowercase();
+    let without_www = lower.strip_prefix("www.").unwrap_or(&lower);
     let cleaned = without_www.trim_end_matches('.');
 
     if cleaned.is_empty() {
@@ -187,11 +196,13 @@ fn wrap_cosmetic_script(css: &str, extra_body: &str) -> String {
     format!(
         "(function(){{\
             if(window.__kbAdblockInstalled)return;\
+            var root=document.head||document.documentElement;\
+            if(!root)return;\
             window.__kbAdblockInstalled=true;\
             var s=document.createElement('style');\
             s.id='kb-adblock-style';\
             s.textContent={css:?};\
-            (document.head||document.documentElement).appendChild(s);\
+            root.appendChild(s);\
             {extra_body}\
         }})();",
     )
@@ -218,12 +229,12 @@ fn build_youtube_cosmetic_script() -> String {
                         if(prevMuted===null){prevMuted=v.muted;}\
                         v.muted=true;\
                         if(Number.isFinite(v.duration)&&v.duration>0){\
-                            v.playbackRate=16;\
-                            accelerated=true;\
+                            try{v.playbackRate=16;accelerated=true;}catch(_){}\
                         }\
-                    }else if(accelerated){\
-                        v.playbackRate=1;\
-                        if(prevMuted!==null){v.muted=prevMuted;prevMuted=null;}\
+                    }else if(accelerated||prevMuted!==null){\
+                        if(accelerated){try{v.playbackRate=1;}catch(_){}}\
+                        if(prevMuted!==null){v.muted=prevMuted;}\
+                        prevMuted=null;\
                         accelerated=false;\
                     }\
                 }\

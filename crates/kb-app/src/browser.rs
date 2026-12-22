@@ -290,6 +290,8 @@ struct StatePayload<'a> {
     incognito: bool,
     maximized: bool,
     active_tab_id: u64,
+    split_tab_id: Option<u64>,
+    split_ratio: f64,
     tabs: Vec<TabUiSnapshot>,
     settings: &'a BrowserSettings,
     bookmarks: &'a [Bookmark],
@@ -349,6 +351,14 @@ enum ChromeCommand {
     },
     DuplicateTab {
         id: u64,
+    },
+    ToggleSplitView {
+        #[serde(rename = "secondaryTabId")]
+        secondary_tab_id: Option<u64>,
+    },
+    SwapSplitTabs,
+    SetSplitRatio {
+        ratio: f64,
     },
     SleepBackgroundTabs,
     Navigate {
@@ -466,6 +476,8 @@ pub struct BrowserHost {
     tabs: Vec<Tab>,
     closed_tabs: Vec<SessionTab>,
     active_tab_id: u64,
+    split_tab_id: Option<u64>,
+    split_ratio: f64,
     next_tab_id: u64,
     total_blocked: u64,
     ram_mb: u64,
@@ -594,6 +606,8 @@ impl BrowserHost {
             tabs: Vec::new(),
             closed_tabs: Vec::new(),
             active_tab_id: 0,
+            split_tab_id: None,
+            split_ratio: 0.5,
             next_tab_id: 1,
             total_blocked: 0,
             ram_mb: 0,
@@ -754,16 +768,35 @@ impl BrowserHost {
         let target_w = target_rect.right - target_rect.left;
         let target_h = target_rect.bottom - target_rect.top;
 
+        let split_id = self.split_tab_id.filter(|&sid| {
+            sid != self.active_tab_id && self.tabs.iter().any(|t| t.id == sid)
+        });
+
         let has_active_web = !self.overlay_open
             && target_w > 0
             && target_h > 0
             && self.tabs.iter().any(|t| {
-                t.id == self.active_tab_id && t.controller.is_some() && !is_internal_url(&t.url)
+                (t.id == self.active_tab_id || Some(t.id) == split_id)
+                    && t.controller.is_some()
+                    && !is_internal_url(&t.url)
             });
 
         if has_active_web {
             let local_rect = RECT {
                 left: 0,
+                top: 0,
+                right: target_w,
+                bottom: target_h,
+            };
+            let split_x = ((target_w as f64) * self.split_ratio.clamp(0.25, 0.75)).round() as i32;
+            let left_rect = RECT {
+                left: 0,
+                top: 0,
+                right: (split_x - 2).max(1),
+                bottom: target_h,
+            };
+            let right_rect = RECT {
+                left: (split_x + 2).min((target_w - 1).max(0)),
                 top: 0,
                 right: target_w,
                 bottom: target_h,
@@ -794,7 +827,17 @@ impl BrowserHost {
                     continue;
                 };
                 unsafe {
-                    if tab.id == self.active_tab_id && !is_internal_url(&tab.url) {
+                    if let Some(sid) = split_id {
+                        if tab.id == self.active_tab_id && !is_internal_url(&tab.url) {
+                            let _ = ctrl.SetBounds(left_rect);
+                            let _ = ctrl.SetIsVisible(true);
+                        } else if tab.id == sid && !is_internal_url(&tab.url) {
+                            let _ = ctrl.SetBounds(right_rect);
+                            let _ = ctrl.SetIsVisible(true);
+                        } else {
+                            let _ = ctrl.SetIsVisible(false);
+                        }
+                    } else if tab.id == self.active_tab_id && !is_internal_url(&tab.url) {
                         let _ = ctrl.SetBounds(local_rect);
                         let _ = ctrl.SetIsVisible(true);
                     } else {
@@ -968,6 +1011,10 @@ impl BrowserHost {
         }
         // Update previous active tab's last_active_secs so sleep timer starts from when user left it.
         let prev_id = self.active_tab_id;
+        if self.split_tab_id == Some(tab_id) && prev_id != tab_id && self.tabs.iter().any(|t| t.id == prev_id) {
+            // Clicking the secondary split tab swaps panes cleanly so split view stays intact.
+            self.split_tab_id = Some(prev_id);
+        }
         let now = now_secs();
         if let Some(prev) = self.tabs.iter_mut().find(|t| t.id == prev_id) {
             prev.last_active_secs = now;
@@ -2417,6 +2464,21 @@ impl BrowserHost {
                     self.activate_tab(new_id);
                 }
             }
+            ChromeCommand::ToggleSplitView { secondary_tab_id } => {
+                self.toggle_split_view(secondary_tab_id);
+            }
+            ChromeCommand::SwapSplitTabs => {
+                if let Some(sid) = self.split_tab_id {
+                    if sid != self.active_tab_id && self.tabs.iter().any(|t| t.id == sid) {
+                        self.activate_tab(sid);
+                    }
+                }
+            }
+            ChromeCommand::SetSplitRatio { ratio } => {
+                self.split_ratio = ratio.clamp(0.25, 0.75);
+                self.sync_active_tab_visibility_and_bounds();
+                self.push_state();
+            }
             ChromeCommand::SleepBackgroundTabs => {
                 self.sleep_background_tabs_now();
             }
@@ -2777,14 +2839,92 @@ impl BrowserHost {
             return true;
         }
 
+        if self.split_tab_id == Some(id) {
+            self.split_tab_id = None;
+        }
+
         if self.active_tab_id == id {
             let next_idx = pos.min(self.tabs.len() - 1);
             let next_id = self.tabs[next_idx].id;
+            if self.split_tab_id == Some(next_id) {
+                self.split_tab_id = None;
+            }
             self.activate_tab(next_id);
         } else {
+            self.sync_active_tab_visibility_and_bounds();
             self.push_state();
         }
         false
+    }
+
+    fn toggle_split_view(&mut self, secondary_tab_id: Option<u64>) {
+        if secondary_tab_id.is_none() && self.split_tab_id.is_some() {
+            self.split_tab_id = None;
+            self.sync_active_tab_visibility_and_bounds();
+            self.push_state();
+            return;
+        }
+
+        let sec_id = if let Some(req_id) = secondary_tab_id {
+            if req_id == self.active_tab_id {
+                self.split_tab_id = None;
+                self.sync_active_tab_visibility_and_bounds();
+                self.push_state();
+                return;
+            }
+            if self.tabs.iter().any(|t| t.id == req_id) {
+                req_id
+            } else {
+                return;
+            }
+        } else if let Some(existing) = self
+            .tabs
+            .iter()
+            .filter(|t| t.id != self.active_tab_id && !is_internal_url(&t.url))
+            .max_by_key(|t| t.last_active_secs)
+            .or_else(|| self.tabs.iter().find(|t| t.id != self.active_tab_id))
+        {
+            existing.id
+        } else {
+            self.create_tab_entry("https://www.google.com", false, false)
+        };
+
+        // Ensure secondary tab has a live web page (if it was rust://newtab, open Google in split pane).
+        let mut need_spawn_url: Option<String> = None;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == sec_id) {
+            if is_internal_url(&tab.url) {
+                tab.url = "https://www.google.com".to_string();
+                tab.title = "Google".to_string();
+                if let Ok(mut shared) = tab.shared_url.write() {
+                    *shared = tab.url.clone();
+                }
+            }
+            if tab.lazy_unloaded {
+                tab.lazy_unloaded = false;
+                tab.sleeping = false;
+                tab.suspending = false;
+                need_spawn_url = Some(tab.url.clone());
+            } else if tab.sleeping || tab.suspending {
+                if let Some(wv) = tab.webview.as_ref() {
+                    if let Ok(wv3) = wv.cast::<ICoreWebView2_3>() {
+                        unsafe {
+                            let _ = wv3.Resume();
+                        }
+                    }
+                }
+                tab.sleeping = false;
+                tab.suspending = false;
+            } else if tab.controller.is_none() && !tab.creating {
+                need_spawn_url = Some(tab.url.clone());
+            }
+        }
+
+        self.split_tab_id = Some(sec_id);
+        if let Some(url) = need_spawn_url {
+            self.ensure_tab_webview_and_navigate(sec_id, url);
+        }
+        self.sync_active_tab_visibility_and_bounds();
+        self.push_state();
     }
 
     fn reopen_closed_tab(&mut self) {
@@ -3243,6 +3383,8 @@ impl BrowserHost {
             incognito: self.incognito,
             maximized: self.maximized,
             active_tab_id: self.active_tab_id,
+            split_tab_id: self.split_tab_id,
+            split_ratio: self.split_ratio,
             tabs: tabs_snap,
             settings: &self.store.settings,
             bookmarks: &self.store.bookmarks,

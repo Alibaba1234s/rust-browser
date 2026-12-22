@@ -13,6 +13,8 @@
     incognito: false,
     maximized: false,
     activeTabId: 0,
+    splitTabId: null,
+    splitRatio: 0.5,
     tabs: [],
     settings: {
       adblockEnabled: true,
@@ -93,6 +95,8 @@
     btnBookmark: document.getElementById('btn-bookmark'),
     btnShield: document.getElementById('btn-shield'),
     shieldCount: document.getElementById('shield-count'),
+    btnSplit: document.getElementById('btn-split'),
+    btnSplitSwap: document.getElementById('btn-split-swap'),
     btnDownloads: document.getElementById('btn-downloads'),
     downloadsDot: document.getElementById('downloads-dot'),
     btnExtensions: document.getElementById('btn-extensions'),
@@ -425,7 +429,17 @@
   }
 
   function openTabContextMenu(tab, clientX, clientY) {
+    const isSplitSecond = state.splitTabId === tab.id;
     openContextMenu(clientX, clientY, [
+      {
+        label: isSplitSecond ? 'Bölünmüş Görünümü Kapat' : 'Yanında Aç (İkiye Böl)',
+        action: () =>
+          post({
+            type: 'toggleSplitView',
+            secondaryTabId: isSplitSecond ? null : tab.id,
+          }),
+      },
+      { sep: true },
       { label: tab.pinned ? 'Sabitlemeyi Kaldır' : 'Sekmeyi Sabitle', action: () => post({ type: 'pinTab', id: tab.id }) },
       { label: tab.muted ? 'Sesi Aç' : 'Sesi Kapat', action: () => post({ type: 'muteTab', id: tab.id }) },
       { label: 'Sekmeyi Çoğalt', action: () => post({ type: 'duplicateTab', id: tab.id }) },
@@ -486,6 +500,7 @@
     const node = document.createElement('div');
     node.className = 'tab-item';
     if (tab.id === state.activeTabId) node.classList.add('active');
+    if (state.splitTabId && tab.id === state.splitTabId) node.classList.add('split-secondary');
     if (tab.pinned) node.classList.add('pinned');
     if (tab.sleeping) node.classList.add('sleeping');
     node.title = tab.title || tab.url;
@@ -520,6 +535,14 @@
     titleSpan.className = 'tab-title';
     titleSpan.textContent = tab.title || tab.url;
     node.appendChild(titleSpan);
+
+    if (state.splitTabId && tab.id === state.splitTabId && !tab.pinned) {
+      const splitBadge = document.createElement('span');
+      splitBadge.className = 'tab-badge split';
+      splitBadge.title = 'Sağ bölmede açık';
+      splitBadge.textContent = '2';
+      node.appendChild(splitBadge);
+    }
 
     if (tab.sleeping && !tab.pinned) {
       const sleepBadge = document.createElement('span');
@@ -661,6 +684,14 @@
   }
 
   function renderToolbar() {
+    const splitOn = Boolean(state.splitTabId);
+    if (el.btnSplit) {
+      el.btnSplit.classList.toggle('active', splitOn);
+      el.btnSplit.title = splitOn ? 'Bölünmüş Görünümü Kapat' : 'Ekranı İkiye Böl (Çift Sekme)';
+    }
+    if (el.btnSplitSwap) {
+      el.btnSplitSwap.classList.toggle('hidden', !splitOn);
+    }
     const tab = activeTab();
     if (!tab) return;
 
@@ -2381,6 +2412,12 @@
   el.btnBookmark.addEventListener('click', () => post({ type: 'toggleBookmark' }));
   el.btnShield.addEventListener('click', () => setSidePanel('shield'));
   el.btnRamPill.addEventListener('click', () => setSidePanel('memory'));
+  if (el.btnSplit) {
+    el.btnSplit.addEventListener('click', () => post({ type: 'toggleSplitView', secondaryTabId: null }));
+  }
+  if (el.btnSplitSwap) {
+    el.btnSplitSwap.addEventListener('click', () => post({ type: 'swapSplitTabs' }));
+  }
   el.btnDownloads.addEventListener('click', () => setSidePanel('downloads'));
   el.btnExtensions.addEventListener('click', () => setSidePanel('extensions'));
   el.btnMenu.addEventListener('click', () => setSidePanel('menu'));
